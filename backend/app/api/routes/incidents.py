@@ -2,6 +2,7 @@ from datetime import datetime
 from typing import Annotated
 
 from fastapi import APIRouter, Path, Query, Response, status
+from pydantic import ValidationError
 
 from app.api.dependencies import CurrentPrincipal, PageDependency, ServicesDependency, invalid, not_found
 from app.api.records import IncidentPath, REPORT_LIMIT, current, evidence_page, expected
@@ -44,8 +45,12 @@ def list_incidents(principal: CurrentPrincipal, registry: ServicesDependency, pa
                    site_id: Identifier | None = None, device_id: DeviceId | None = None, severity: IncidentSeverity | None = None,
                    status_filter: Annotated[LifecycleStatus | None, Query(alias="status")] = None, fault_domain: FaultDomain | None = None,
                    start: datetime | None = None, end: datetime | None = None) -> dict:
-    criteria = IncidentFilter(site_id=site_id, device_id=device_id, severity=severity, status=status_filter,
-                              fault_domain=fault_domain, start=start, end=end, limit=REPORT_LIMIT)
+    try:
+        criteria = IncidentFilter(site_id=site_id, device_id=device_id, severity=severity, status=status_filter,
+                                  fault_domain=fault_domain, start=start, end=end, limit=REPORT_LIMIT)
+    except ValidationError as exc:
+        # start/end must be UTC timestamps with start before end; a bad range is the caller's error, not a server fault.
+        raise invalid(f"Invalid incident filter: {exc.errors()[0]['msg'].removeprefix('Value error, ')}") from None
     return page.slice(registry.secured_incidents.list_incidents(principal, criteria))
 
 

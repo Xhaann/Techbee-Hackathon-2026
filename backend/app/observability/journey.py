@@ -5,7 +5,8 @@ from typing import Any
 
 from app.diagnostics.common import ToolInputError, invalid, load_dataset, sample_ref, samples_for
 from app.diagnostics.topology import Forwarding, resolve_endpoint, vlan_for
-from app.network.models import DeviceRole, DeviceType, LinkStatus, LinkType, TransportProtocol, match_firewall_rule
+from app.network.models import (DeviceRole, DeviceType, FirewallRule, LinkStatus, LinkType, TransportProtocol,
+                                match_firewall_rule)
 from app.observability.simulation import running_config, scenario_flows
 
 LAN_HOP_MS = 0.3
@@ -19,6 +20,25 @@ VERDICT_TEXT = {
     "leaves_network": "The packet leaves the modelled network toward the internet",
     "indeterminate": "The path cannot be fully determined from the available telemetry",
 }
+
+
+PORT_DEPENDENT = "The firewall decision depends on the destination port; give a port to evaluate it"
+
+
+def port_rules_before(rules: list[FirewallRule], device_id: str, source: IPv4Address, destination: IPv4Address,
+                      protocol: TransportProtocol, matched: FirewallRule | None, at: Any) -> list[FirewallRule]:
+    """Port-specific rules for this flow that a firewall checks before the rule a port-less query matched. Without a port,
+    any of them could decide the packet, so the matched rule (often the final deny-all) is not the answer."""
+    ordered = sorted((rule for rule in rules if rule.device_id == device_id and rule.enabled and rule.last_modified <= at),
+                     key=lambda rule: rule.priority)
+    found = []
+    for rule in ordered:
+        if matched is not None and rule.rule_id == matched.rule_id:
+            break
+        if rule.destination_port is not None and source in rule.source and destination in rule.destination \
+                and rule.protocol in (None, protocol):
+            found.append(rule)
+    return found
 
 
 def interface_mtu(scenario_id: str, interface_id: str, documented: int) -> int:
@@ -108,6 +128,7 @@ def trace(scenario_id: str, source: Any, destination: Any, protocol: str = "tcp"
     elif not ordered:
         ordered.append([start, None])
     hops, cumulative, verdict, verdict_hop, path_mtu, evidence = [], 0.0, None, None, None, []
+    verdict_text = None
     previous_link = None
     for index, (device_id, link_id) in enumerate(ordered):
         device = devices[device_id]
@@ -122,12 +143,26 @@ def trace(scenario_id: str, source: Any, destination: Any, protocol: str = "tcp"
         if device.device_type == DeviceType.FIREWALL:
             rule = match_firewall_rule(dataset.firewall.rules, device_id, source_address, destination_address, transport, port,
                                        dataset.scenario.window_end)
-            hop["policy"] = {"rule_id": rule.rule_id, "name": rule.name, "action": rule.action.value} if rule else \
-                {"rule_id": None, "name": "implicit", "action": "no matching rule"}
-            if rule is not None:
-                evidence.append({"collection": "firewall_rules", "record_id": rule.rule_id, "timestamp": rule.last_modified.isoformat()})
-                if rule.action.value == "deny" and verdict is None:
-                    verdict, verdict_hop = "dropped_by_policy", index + 1
+            by_port = port_rules_before(dataset.firewall.rules, device_id, source_address, destination_address, transport, rule,
+                                        dataset.scenario.window_end) if port is None and transport != TransportProtocol.ICMP else []
+            if by_port:
+                ports = sorted({r.destination_port for r in by_port})
+                hop["policy"] = {"rule_id": None, "name": "depends on the destination port", "action": "undetermined"}
+                notes.append(f"No destination port was given, and {device_id} decides {transport.value.upper()} traffic to "
+                             f"{destination_address} by port (rules for port{'s' if len(ports) > 1 else ''} "
+                             f"{', '.join(map(str, ports[:6]))}). Give a port to see which rule applies.")
+                evidence += [{"collection": "firewall_rules", "record_id": r.rule_id, "timestamp": r.last_modified.isoformat()}
+                             for r in by_port[:6]]
+                if verdict is None:
+                    verdict, verdict_hop, verdict_text = "indeterminate", index + 1, PORT_DEPENDENT
+            else:
+                hop["policy"] = {"rule_id": rule.rule_id, "name": rule.name, "action": rule.action.value} if rule else \
+                    {"rule_id": None, "name": "implicit", "action": "no matching rule"}
+                if rule is not None:
+                    evidence.append({"collection": "firewall_rules", "record_id": rule.rule_id,
+                                     "timestamp": rule.last_modified.isoformat()})
+                    if rule.action.value == "deny" and verdict is None:
+                        verdict, verdict_hop = "dropped_by_policy", index + 1
         if link_id:
             link = links[link_id]
             egress = next(i for i in (link.a_interface_id, link.b_interface_id) if interfaces[i].device_id == device_id)
@@ -191,7 +226,7 @@ def trace(scenario_id: str, source: Any, destination: Any, protocol: str = "tcp"
         "request": {"source": source, "destination": destination, "protocol": transport.value, "port": port, "size_bytes": size_bytes},
         "source": {"device_id": source_device.device_id if source_device else None, "address": str(source_address)},
         "destination": {"device_id": destination_device.device_id if destination_device else None, "address": str(destination_address)},
-        "verdict": verdict, "verdict_text": VERDICT_TEXT[verdict], "verdict_hop": verdict_hop, "failure": failure,
+        "verdict": verdict, "verdict_text": verdict_text or VERDICT_TEXT[verdict], "verdict_hop": verdict_hop, "failure": failure,
         "hops": hops, "total_latency_ms": round(cumulative, 2), "path_mtu": path_mtu, "mtu_note": mtu_note,
         "observed_flows": flows, "evidence": evidence[:40], "notes": notes + more,
         "evaluated_at": dataset.scenario.window_end.isoformat(),

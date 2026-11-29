@@ -3,18 +3,20 @@ from typing import Literal
 from fastapi import APIRouter
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.api.dependencies import CurrentPrincipal, PageDependency, ServicesDependency, not_found
+from app.api.dependencies import CurrentPrincipal, PageDependency, ServicesDependency, invalid, not_found
 from app.api.records import DiagnosisPath, diagnosis_record, evidence_page
 from app.api.schemas import EvidencePage
 from app.advanced import AdvancedDiagnosis, AdvancedRequest
+from app.engine.planner import DiagnosisRequestError
 from app.engine.schema import Diagnosis, DiagnosisRequest
 from app.incidents.models import DiagnosisRecord
 from app.network.repository import scenario_exists
 from app.network.models import Identifier
-from app.network.repository import load_scenario
+from app.network.repository import load_scenario, load_topology
 from app.reasoning.report import ReasoningReport, analyze
 from app.reasoning.specialists import Scope, investigate
 from app.security.permissions import Permission, SecuredIncidentService, authorize
+from app.security.secrets import redact
 
 router = APIRouter(prefix="/diagnosis", tags=["diagnosis"])
 
@@ -29,7 +31,10 @@ def diagnose(request: DiagnosisRequest, principal: CurrentPrincipal, registry: S
     authorize(principal, Permission.RUN_DIAGNOSTICS)
     known_scenario(request.scenario_id)
     with registry.model_slot():
-        return registry.diagnosis_engine().diagnose(request)
+        try:
+            return registry.diagnosis_engine().diagnose(request)
+        except DiagnosisRequestError as exc:
+            raise invalid(redact(str(exc))) from None
 
 
 @router.post("/advanced", response_model=AdvancedDiagnosis)
@@ -41,7 +46,10 @@ def advanced(request: AdvancedRequest, principal: CurrentPrincipal, registry: Se
     else:
         authorize(principal, Permission.VIEW_INCIDENTS)
     with registry.model_slot():
-        return registry.advanced_engine(SecuredIncidentService.visibility(principal)).analyze(request)
+        try:
+            return registry.advanced_engine(SecuredIncidentService.visibility(principal)).analyze(request)
+        except DiagnosisRequestError as exc:
+            raise invalid(redact(str(exc))) from None
 
 
 class MultiAgentRequest(BaseModel):
@@ -78,6 +86,13 @@ def multi_agent(request: MultiAgentRequest, principal: CurrentPrincipal, registr
     budget, then the reasoning engine weighs the evidence. No model is called and nothing is changed."""
     authorize(principal, Permission.RUN_DIAGNOSTICS)
     known_scenario(request.scenario_id)
+    known_sites = {site.site_id for site in load_topology().sites}
+    unknown = [site for site in dict.fromkeys(request.site_ids + request.unaffected_site_ids) if site not in known_sites]
+    if unknown:
+        raise invalid(f"Unknown site identifiers: {', '.join(unknown)}")
+    both = [site for site in dict.fromkeys(request.site_ids) if site in request.unaffected_site_ids]
+    if both:
+        raise invalid(f"A site can't be both affected and unaffected: {', '.join(both)}")
     scope = Scope(request.scenario_id, tuple(request.site_ids), tuple(request.services), (), tuple(request.unaffected_site_ids),
                   request.description)
     with registry.in_flight.claim(f"multi-agent|{principal.subject}|{scope}", "This investigation is already running"):

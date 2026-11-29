@@ -42,7 +42,7 @@ All network data in this repository is synthetic. Nothing connects to a real dev
 | Agent | Microsoft Agent Framework (`agent-framework-core`, `agent-framework-openai`), OpenAI-compatible chat completions |
 | Frontend | Next.js 16, React 19, TypeScript, Tailwind CSS 4, TanStack Query, `@ui-sdk/react`, lucide icons |
 | Storage | JSON files on local disk (incidents, conversations, sessions); nothing external |
-| Tests | pytest (backend), TypeScript and ESLint (frontend), a Postman collection for the API |
+| Tests | pytest (backend), Playwright browser tests, TypeScript and ESLint (frontend), a Postman collection for the API |
 
 ## Architecture
 

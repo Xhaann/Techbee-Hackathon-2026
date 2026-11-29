@@ -397,7 +397,8 @@ function sentence(text: string) {
 }
 
 function DuplicateNotice({ outcome, onOpenAnyway, onGo }: { outcome: CreationOutcome; onOpenAnyway: () => void; onGo: (id: string) => void }) {
-  const match = outcome.duplicate_of;
+  // The duplicate rule (same site, time window, symptom overlap) decides this. The overall match strength also weighs the
+  // fault domain, devices and evidence a new report can't have yet, so it would read "weak" next to an exact duplicate.
   return (
     <div className="rounded-[10px] bg-amber-soft px-4 py-3 shadow-[0_0_0_1px_var(--amber-line)]">
       <div className="text-[13.5px] font-medium text-amber">
@@ -405,7 +406,6 @@ function DuplicateNotice({ outcome, onOpenAnyway, onGo }: { outcome: CreationOut
       </div>
       <p className="mt-1 text-[12.5px] leading-[1.45] text-ink-2">
         {sentence(outcome.duplicate_reason ?? "The report matches an active incident")}
-        {match ? ` Match strength: ${match.strength}.` : ""}
       </p>
       <div className="mt-2.5 flex gap-2">
         <Button size="sm" variant="primary" type="button" onClick={() => onGo(outcome.incident.incident_id)}>

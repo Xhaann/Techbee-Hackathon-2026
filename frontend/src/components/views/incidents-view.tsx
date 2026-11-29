@@ -140,7 +140,9 @@ export function IncidentsView() {
             <ErrorNote message={describeError(list.error)} onRetry={() => list.refetch()} />
           ) : items.length === 0 ? (
             <div className="card px-5 py-8 text-center">
-              <p className="text-[13.5px] text-ink-2">No incident matches these filters.</p>
+              <p className="text-[13.5px] text-ink-2">
+                {[status, severity, site, domain].every((value) => value === ALL) ? "No incidents you can see yet." : "No incident matches these filters."}
+              </p>
               {can("create_incidents") ? (
                 <Link href="/diagnose" className="mt-2 inline-flex items-center gap-1 text-[13px] text-accent hover:underline">
                   Open one from a user report <ArrowRight className="size-3.5" aria-hidden />

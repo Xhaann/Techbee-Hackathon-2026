@@ -10,7 +10,6 @@ Seeding is idempotent. A record that already exists is left alone, whoever chang
 reported incidents are never touched. Only a run that stopped part-way resumes, and only while the seeder is still the
 sole actor on the record.
 """
-import logging
 from dataclasses import dataclass, field
 
 from app.engine import DiagnosisEngine
@@ -18,8 +17,9 @@ from app.incidents.errors import IncidentConflictError, IncidentError, IncidentI
 from app.incidents.models import Actor, ActorKind, Incident, IncidentCreateRequest, IncidentSource, LifecycleStatus
 from app.incidents.service import IncidentService
 from app.network.repository import list_protocol_scenario_ids, load_scenario
+from app.security.secrets import redacting_logger
 
-logger = logging.getLogger(__name__)
+logger = redacting_logger(__name__)
 DEMO_ACTOR = Actor(kind=ActorKind.SYSTEM, actor_id="demo-seed")
 DEMO_PREFIX = "SCN-"
 

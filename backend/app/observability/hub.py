@@ -5,7 +5,6 @@ reached the oldest data goes first and the drop is counted, so a burst of ingest
 limit or stall the API. Readers ask for data after a sequence cursor, so clients poll or stream incrementally.
 """
 import asyncio
-import logging
 import math
 import threading
 from collections import Counter, OrderedDict, deque
@@ -14,8 +13,9 @@ from datetime import datetime, timezone
 from typing import Any
 
 from app.observability.adapters import FlowRecord, NetworkEventRecord, TelemetrySample
+from app.security.secrets import redacting_logger
 
-log = logging.getLogger(__name__)
+log = redacting_logger(__name__)
 INGEST = "ingest"
 
 

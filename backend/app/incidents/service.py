@@ -135,6 +135,15 @@ def coerce(kind: type[Enum], value: Any, label: str) -> Any:
         raise IncidentValidationError(f"Invalid {label}: must be one of {', '.join(item.value for item in kind)}") from None
 
 
+def clean(text: Any) -> Any:
+    """Free text a person types into a reason, note or summary is stored without secrets, as titles and descriptions are."""
+    if isinstance(text, str):
+        return redact(text)
+    if isinstance(text, list):
+        return [redact(item) if isinstance(item, str) else item for item in text]
+    return text
+
+
 def require_status(incident: Incident, allowed: set[LifecycleStatus] | frozenset[LifecycleStatus], action: str) -> None:
     if incident.status not in allowed:
         raise InvalidTransitionError(f"Cannot {action} while the incident is {incident.status.value}")
@@ -287,6 +296,7 @@ class IncidentService:
     def change_status(self, incident_id: str, actor: Actor, target: LifecycleStatus, reason: str | None = None) -> Incident:
         require_actor(actor, OPERATORS, "change incident status")
         target = coerce(LifecycleStatus, target, "status")
+        reason = clean(reason)
         incident = self.get_incident(incident_id)
         if target in DEDICATED_TARGETS:
             raise InvalidTransitionError(f"Use {DEDICATED_TARGETS[target]} to move an incident to {target.value}")
@@ -301,6 +311,7 @@ class IncidentService:
     def change_severity(self, incident_id: str, actor: Actor, severity: IncidentSeverity, reason: str) -> Incident:
         require_actor(actor, HUMAN, "change severity")
         severity = coerce(IncidentSeverity, severity, "severity")
+        reason = clean(reason)
         if not reason or not reason.strip():
             raise IncidentValidationError("A reason is required to change severity")
         incident = self.get_incident(incident_id)
@@ -328,6 +339,7 @@ class IncidentService:
     def change_priority(self, incident_id: str, actor: Actor, priority: IncidentPriority, reason: str) -> Incident:
         require_actor(actor, HUMAN, "change priority")
         priority = coerce(IncidentPriority, priority, "priority")
+        reason = clean(reason)
         if not reason or not reason.strip():
             raise IncidentValidationError("A reason is required to change priority")
         incident = self.get_incident(incident_id)
@@ -342,6 +354,7 @@ class IncidentService:
     def classify(self, incident_id: str, actor: Actor, fault_domain: FaultDomain, reason: str) -> Incident:
         require_actor(actor, HUMAN, "confirm a classification")
         fault_domain = coerce(FaultDomain, fault_domain, "fault domain")
+        reason = clean(reason)
         if not reason or not reason.strip():
             raise IncidentValidationError("A reason is required to confirm a classification")
         incident = self.get_incident(incident_id)
@@ -482,6 +495,7 @@ class IncidentService:
     def create_escalation(self, incident_id: str, actor: Actor, team: str | None = None,
                           priority: IncidentPriority | None = None, reason: str | None = None) -> Incident:
         require_actor(actor, OPERATORS, "create escalations")
+        team, reason = clean(team), clean(reason)
         priority = coerce(IncidentPriority, priority, "priority") if priority is not None else None
         incident = self.get_incident(incident_id)
         record = incident.active_diagnosis
@@ -528,6 +542,7 @@ class IncidentService:
     def update_escalation(self, incident_id: str, escalation_id: str, actor: Actor, status: EscalationStatus,
                           note: str, assigned_team: str | None = None) -> Incident:
         require_actor(actor, HUMAN, "update escalations")
+        note, assigned_team = clean(note), clean(assigned_team)
         status = coerce(EscalationStatus, status, "escalation status")
         incident = self.get_incident(incident_id)
         current = next((e for e in incident.escalations if e.escalation_id == escalation_id), None)
@@ -569,6 +584,7 @@ class IncidentService:
     def propose_resolution(self, incident_id: str, actor: Actor, summary: str, fault_domain: FaultDomain,
                            notes: list[str] | None = None, responsible_team: str | None = None) -> Incident:
         require_actor(actor, ANYONE, "propose resolutions")
+        summary, notes, responsible_team = clean(summary), clean(notes), clean(responsible_team)
         fault_domain = coerce(FaultDomain, fault_domain, "fault domain")
         incident = self.get_incident(incident_id)
         require_status(incident, ACTIVE_STATUSES - {LifecycleStatus.NEW, LifecycleStatus.ACKNOWLEDGED}, "propose a resolution")
@@ -588,6 +604,7 @@ class IncidentService:
     def verify_resolution(self, incident_id: str, actor: Actor, approved: bool, note: str,
                           responsible_team: str | None = None) -> Incident:
         require_actor(actor, HUMAN, "verify resolutions")
+        note, responsible_team = clean(note), clean(responsible_team)
         if not note or not note.strip():
             raise IncidentValidationError("A verification note is required")
         incident = self.get_incident(incident_id)
@@ -620,6 +637,7 @@ class IncidentService:
 
     def close_incident(self, incident_id: str, actor: Actor, note: str) -> Incident:
         require_actor(actor, HUMAN, "close incidents")
+        note = clean(note)
         if not note or not note.strip():
             raise IncidentValidationError("A closure note is required")
         incident = self.get_incident(incident_id)
@@ -644,6 +662,7 @@ class IncidentService:
 
     def reopen_incident(self, incident_id: str, actor: Actor, reason: str) -> Incident:
         require_actor(actor, HUMAN, "reopen incidents")
+        reason = clean(reason)
         if not reason or not reason.strip():
             raise IncidentValidationError("A reason is required to reopen an incident")
         incident = self.get_incident(incident_id)

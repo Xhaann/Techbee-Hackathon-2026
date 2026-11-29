@@ -5,16 +5,16 @@ oversized datagrams, and are rate limited, so a flood cannot grow memory or star
 the same decoders and inventory checks as the authenticated ingest API.
 """
 import asyncio
-import logging
 import time
 from typing import TYPE_CHECKING
 
 from app.observability.adapters import FlowDecodeError, decode_ipfix, decode_netflow_v5
+from app.security.secrets import redacting_logger
 
 if TYPE_CHECKING:
     from app.observability.service import ObservabilityService
 
-log = logging.getLogger(__name__)
+log = redacting_logger(__name__)
 MAX_SYSLOG_DATAGRAM = 8192
 MAX_LINES_PER_DATAGRAM = 20
 

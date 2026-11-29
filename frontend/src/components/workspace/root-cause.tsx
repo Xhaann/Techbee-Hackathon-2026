@@ -41,8 +41,9 @@ export function RootCauseCard({ incident, record, diagnosis }: { incident: Incid
         <p className="mt-1.5 text-[13px] leading-[1.45] text-ink-2 text-pretty">{diagnosis.fault.root_cause}</p>
         <p className="mt-1 text-[12px] text-ink-3">{meta.join(" · ")}</p>
       </div>
-      <div className="shrink-0 sm:w-[168px] sm:border-l sm:border-line-strong sm:pl-5" title={diagnosis.confidence.explanation}>
-        <div className="flex items-baseline gap-2">
+      {/* At least 168px; a long level such as "Insufficient" widens the block rather than spilling past the card. */}
+      <div className="shrink-0 sm:min-w-[168px] sm:border-l sm:border-line-strong sm:pl-5" title={diagnosis.confidence.explanation}>
+        <div className="flex items-baseline gap-2 whitespace-nowrap">
           <span className="text-[24px] leading-none font-semibold tracking-[-0.03em] text-ink">{CONFIDENCE_LABEL[diagnosis.confidence.level]}</span>
           <span className="text-[12.5px] text-ink-3">confidence</span>
         </div>

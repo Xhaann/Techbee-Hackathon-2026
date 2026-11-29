@@ -1,3 +1,4 @@
+import re
 from ipaddress import IPv4Address
 from typing import Any
 
@@ -34,6 +35,8 @@ from app.network.models import (
 
 MAX_FORWARDING_HOPS = 16
 PATH_WARNING = "Path data models one path per branch service; alternate routes are not represented"
+
+DEVICE_ID_FORMAT = re.compile(r"^[A-Z0-9]+(?:-[A-Z0-9]+)+$")  # the DeviceId pattern
 
 
 def device_dependencies(topology: NetworkTopology, device_id: str) -> dict[str, Any]:
@@ -180,6 +183,8 @@ def resolve_endpoint(topology: NetworkTopology, value: Any, label: str) -> tuple
     devices = {device.device_id: device for device in topology.devices}
     notes: list[str] = []
     if address is None:
+        if not DEVICE_ID_FORMAT.match(value):
+            raise invalid(f"{label} must be a device identifier or an IPv4 address")
         device = require_device(topology, value)
         candidates = [device.management_ip] + [
             i.ip_address.ip for i in topology.interfaces if i.device_id == device.device_id and i.mode == InterfaceMode.VIRTUAL

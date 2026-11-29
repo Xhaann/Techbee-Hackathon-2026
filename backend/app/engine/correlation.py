@@ -1,7 +1,7 @@
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from ipaddress import IPv4Address
+from ipaddress import IPv4Address, IPv4Network
 
 from app.engine.evidence import EVENT_COLLECTIONS
 from app.engine.executor import ToolCallRecord
@@ -43,6 +43,13 @@ EDGE_CHANGE_CODES = {"POLICY_CHANGED", "CONFIG_CHANGED", "FIREWALL_RULE_MODIFIED
 VLAN_LOG_CODES = {"VLAN_INACTIVE", "VLAN_NOT_FOUND", "VLAN_MISSING"}
 VLAN_DELETED = re.compile(r"\bno vlan (\d+)\b", re.IGNORECASE)
 VLAN_NUMBER = re.compile(r"\bvlan (\d+)\b", re.IGNORECASE)
+# Spanning tree that keeps reconverging: a new root bridge, or a burst of topology changes. Two changes in a window is normal port
+# activity (a desk PC rebooting), so a burst needs at least STP_CHANGE_BURST of them.
+STP_ROOT_CODES = {"STP_ROOT_CHANGE"}
+STP_CHANGE_CODES = {"STP_TOPOLOGY_CHANGE"}
+STP_CHANGE_BURST = 5
+ROOT_PORT = re.compile(r"New Root Port is ([A-Za-z]+[\d/.]*\d)", re.IGNORECASE)
+ROUTE_CHANGE_CODES = {"ROUTES_ADDED", "ROUTES_CHANGED", "ROUTE_NEXT_HOP_CHANGED"}
 # Evidence that only rules a cause out (the layer-3 path works) corroborates a service hypothesis but is not evidence for it.
 EXCLUSIONARY_CODES = {"PATH_REACHABLE"}
 
@@ -532,6 +539,75 @@ class Correlator:
             candidate.sites.add(self.devices[device].site_id)
             candidate.add(mine + [item for item in trunk if item.device_id == device])
 
+    def spanning_tree(self) -> None:
+        """A switch whose spanning tree keeps reconverging. Each topology change flushes MAC tables and floods traffic, which users
+        feel as short freezes. Why the root moved (for example another switch on a user port) is not in the logs."""
+        logs = [item for record in self.calls("get_device_logs") for item in self.pick(record, STP_ROOT_CODES | STP_CHANGE_CODES)]
+        for device in sorted({item.device_id for item in logs if item.device_id}):
+            if device not in self.devices or self.devices[device].device_type.value != "switch":
+                continue
+            roots = [item for item in logs if item.device_id == device and item.code in STP_ROOT_CODES]
+            changes = [item for item in logs if item.device_id == device and item.code in STP_CHANGE_CODES]
+            if not roots and len(changes) < STP_CHANGE_BURST:
+                continue
+            vlans = sorted({int(n) for item in roots + changes for n in VLAN_NUMBER.findall(item.summary)})
+            scope = f" for VLAN {', '.join(map(str, vlans))}" if vlans else ""
+            port = next((match.group(1) for item in roots for match in [ROOT_PORT.search(item.summary)] if match), None)
+            if roots:
+                what = f"the spanning-tree root{scope} moved" + (f" to a bridge behind {port}" if port else "")
+                what += f" and {len(changes)} topology changes followed" if changes else ""
+            else:
+                what = f"{len(changes)} spanning-tree topology changes{scope}"
+            candidate = self.candidate(
+                FaultDomain.SWITCHING, [device], [],
+                f"Spanning-tree instability on {device}: {what}; each change flushes MAC tables, so users see short freezes",
+                "Switch logs show the spanning tree reconverging repeatedly; a couple of topology changes alone would be normal")
+            candidate.sites.add(self.devices[device].site_id)
+            candidate.add(roots + changes)
+            candidate.ceiling = (Confidence.MEDIUM, "The logs show the instability; what moved the root is not observed")
+
+    def egress_site(self, router: str, route: dict | None) -> tuple[str | None, str | None]:
+        """The device and site a route sends traffic to: the far end of the link on its egress interface."""
+        interface = (route or {}).get("interface_id")
+        link = next((l for l in self.links.values() if interface in (l.a_interface_id, l.b_interface_id)), None) if interface else None
+        if link is None:
+            return None, None
+        far = link.b_device_id if link.a_device_id == router else link.a_device_id
+        return far, self.devices[far].site_id if far in self.devices else None
+
+    def return_path(self) -> None:
+        """A router that gained a route for part of an affected site's own addresses pointing somewhere else: traffic from the site
+        still gets out, but replies to the hosts in that range go elsewhere, so only those hosts fail."""
+        subnets = {site: [vlan.subnet for vlan in self.topology.vlans if vlan.site_id == site] for site in self.sites}
+        for record in self.calls("get_routing_state"):
+            data = record.result.data
+            router = data["device_id"]
+            routes = {route["prefix"]: route for route in data["routing_table"]["routes"]}
+            for change in data.get("route_changes", []):
+                if change.get("change_type") not in ("added", "modified") or not change.get("new_next_hop"):
+                    continue
+                prefix = IPv4Network(change["prefix"])
+                site = next((s for s, nets in subnets.items() if any(prefix.subnet_of(net) for net in nets)), None)
+                far, toward = self.egress_site(router, routes.get(change["prefix"]))
+                if site is None or toward is None or toward == site:
+                    continue
+                items = [item for item in self.pick(record, ROUTE_CHANGE_CODES) if change["prefix"] in item.summary]
+                # Corroboration: the clients that fail are exactly the hosts the route now sends elsewhere.
+                failing = [item for dns in self.calls("get_dhcp_dns_status")
+                           if any(IPv4Address(q["client_ip"]) in prefix for q in dns.result.data.get("dns", {}).get("failed_queries", [])
+                                  if q.get("client_ip"))
+                           for item in self.current(self.pick(dns, {"DNS_TIMEOUTS"}))]
+                candidate = self.candidate(
+                    FaultDomain.ROUTING, [router, far], [],
+                    f"{router} installed {prefix} (part of {site}'s addresses) via {far} at {change['timestamp'][11:16]} UTC, so replies "
+                    f"to the hosts in {prefix} go to {toward} instead of {site}",
+                    "Traffic from the site gets out, but the upstream router now prefers a more specific route for some of the site's "
+                    "addresses that points to another site" + ("; the clients that time out are in that range" if failing else ""))
+                candidate.sites.add(site)
+                candidate.add(items + failing)
+                if not failing:
+                    candidate.ceiling = (Confidence.MEDIUM, "The route is observed; that it is what breaks the failing hosts is inferred")
+
     def rank(self) -> list[Candidate]:
         def order(candidate: Candidate) -> tuple:
             return (bool(candidate.contradicting), PRECEDENCE.get(candidate.domain, 2), not self.covers(candidate), -candidate.score,
@@ -616,6 +692,8 @@ class Correlator:
         self.temporal()
         self.egress()
         self.switching()
+        self.spanning_tree()
+        self.return_path()
         self.changes()
         self.services()
         ranked = self.rank()

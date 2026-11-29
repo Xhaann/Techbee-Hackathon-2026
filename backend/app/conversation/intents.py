@@ -5,12 +5,14 @@ request, a check request that names (or clearly implies) a target, and a quick a
 general conversation, knowledge questions, symptom descriptions and evidence explanations never plan a tool call.
 """
 import re
+from datetime import datetime, time, timedelta
 
 from app.conversation.assist import looks_like_output
-from app.conversation.entities import TopologyIndex, extract, wan_interface_requested
-from app.conversation.protocol_intents import protocol_request, scan_requested
+from app.conversation.entities import DEVICE_SHAPE, TopologyIndex, extract, services_ruled_out, wan_interface_requested
+from app.conversation.protocol_intents import CHECK_CUE, protocol_request, scan_requested
 from app.conversation.models import ConversationContext, Entities, Intent, IntentResult, PlannedCall
 from app.network.models import DeviceRole
+from app.network.repository import load_scenario
 
 MAX_PLANNED_CALLS = 4
 I = re.IGNORECASE
@@ -69,6 +71,32 @@ ACKNOWLEDGE = re.compile(r"^(?:thanks?(?: you)?(?: so much| a lot)?|thx|ty|cheer
 AFFIRM = re.compile(r"^(?:yes|yep|yeah|yup|sure|ok(?:ay)?|go ahead|do it|please do|run it|proceed|sounds good|go for it|"
                     r"let'?s do it|let'?s go|confirm(?:ed)?|absolutely|y|start it|please)\b", re.IGNORECASE)
 NEGATE = re.compile(r"^(?:no|nope|nah|not now|not yet|don'?t|do not|skip|never ?mind|later|hold off|wait)\b", re.IGNORECASE)
+HOLD = re.compile(r"\b(?:don'?t|do not) (?:run|start|check|do) (?:anything|it|that|this|them|yet|any)\b|^(?:not yet|hold off|wait)\b",
+                  re.IGNORECASE)
+INCIDENT_ID = re.compile(r"\bINC-\d{8}-\d{4}\b", re.IGNORECASE)
+# Protocols the telemetry has no data for. Asking about one gets that answer; no other check is run in its place.
+UNSUPPORTED_PROTOCOLS = {"eigrp": "EIGRP", "is-is": "IS-IS", "isis": "IS-IS", "rip": "RIP", "ripv2": "RIP", "hsrp": "HSRP",
+                         "vrrp": "VRRP", "glbp": "GLBP", "mpls": "MPLS", "ldp": "LDP", "rsvp": "RSVP", "bfd": "BFD", "vxlan": "VXLAN",
+                         "evpn": "EVPN", "lacp": "LACP"}
+UNSUPPORTED_PROTOCOL = re.compile(r"\b(eigrp|is-is|isis|hsrp|vrrp|glbp|mpls|ldp|rsvp|bfd|vxlan|evpn|lacp)\b|\b(RIP(?:v2)?)\b",
+                                  re.IGNORECASE)
+# "What's different between the two sites?", "compare Singapore and Bengaluru": two sites side by side.
+COMPARE = re.compile(r"\b(?:differen(?:t|ce|ces)|differ|compare[sd]?|comparison|versus|vs\.?)(?=\W|$)", re.IGNORECASE)
+COMPARE_ASKED = re.compile(r"^\s*(?:please\s+)?(?:can you\s+|could you\s+)?(?:compare|what|how|show|tell|is|are|why)\b|\?\s*$",
+                           re.IGNORECASE)
+SITE_WORDS = re.compile(r"\b(?:sites?|offices?|branches?|locations?)\b", re.IGNORECASE)
+# A time of day in a timeline question: "at 9am", "around 08:55 UTC", "between 9:00 and 9:05", "since 9".
+CLOCK = re.compile(
+    r"(?:\b(?P<prep>at|around|about|near|by|since|after|before|from|between)\s+)?"
+    r"\b(?P<h>[01]?\d|2[0-3])(?::(?P<m>[0-5]\d))?\s*(?P<ampm>[ap]\.?m\.?)?"
+    r"(?:\s*(?:and|to|-|until|till)\s*(?P<h2>[01]?\d|2[0-3])(?::(?P<m2>[0-5]\d))?\s*(?P<ampm2>[ap]\.?m\.?)?)?"
+    r"(?:\s*(?P<zone>utc|gmt|z\b|local|[a-z]{2,4}t\b))?", re.IGNORECASE)
+AROUND = timedelta(minutes=10)
+# A request that names BGP or OSPF is answered for that protocol only.
+ROUTING_PROTOCOL = re.compile(r"\b(bgp|ospf)(?:v2)?\b", re.IGNORECASE)
+# "and the switch?", "what about the router?": the device in that role at the site being discussed.
+REFERENCE_ROLE = re.compile(r"\b(?:the|that|this|its|their)\s+(?:(?:access|edge|wan|branch|site|local)\s+)?(switch|router|gateway)\b",
+                            re.IGNORECASE)
 CANCEL = re.compile(r"^(?:cancel|stop|abort|halt|kill|terminate)\b|\b(?:cancel|stop|abort|halt) (?:the |this |that )?"
                     r"(?:investigation|diagnosis|check|checks|run|it|that)\b", re.IGNORECASE)
 CAPABILITIES = re.compile(r"\b(?:what can you do|what (?:do|can) you help|what do you do|who are you|what are you|how can you help|"
@@ -85,12 +113,15 @@ HUMAN_ACTIONS: list[tuple[str, re.Pattern[str]]] = [
                         r"(?:.{0,30}\b(?:incident|ticket|record)\b)?|^(?:save|attach) (?:it|this|that)\b", re.IGNORECASE)),
     ("escalate", re.compile(r"^(?:please )?(?:escalate|page|notify)\b|\b(?:can|could|should|let'?s|please) (?:you |we )?escalate\b|"
                             r"\bescalate (?:it|this|to)\b|\b(?:raise|open) (?:a |an )?(?:ticket|case) with\b", re.IGNORECASE)),
-    ("close", re.compile(r"\b(?:close|resolve)\b.{0,20}\b(?:incident|ticket|it|this)\b", re.IGNORECASE)),
+    ("close", re.compile(r"\b(?:close|resolve)\b.{0,20}\b(?:incident|ticket|it|this)\b|\b(?:mark|set|flag)\b.{0,20}\bclosed\b",
+                         re.IGNORECASE)),
     ("reopen", re.compile(r"\breopen\b", re.IGNORECASE)),
     ("severity", re.compile(r"\b(?:change|set|raise|lower|bump|increase|decrease|update|downgrade|upgrade)\b.{0,20}\bseverity\b", re.IGNORECASE)),
     ("priority", re.compile(r"\b(?:change|set|raise|lower|bump|increase|decrease|update|downgrade|upgrade)\b.{0,20}\bpriority\b", re.IGNORECASE)),
     ("propose", re.compile(r"\b(?:propose|record|log|submit)\b.{0,20}\b(?:resolution|fix)\b", re.IGNORECASE)),
-    ("verify", re.compile(r"\bverify\b.{0,20}\b(?:resolution|fix)\b", re.IGNORECASE)),
+    # The incident becomes resolved when a person verifies the resolution, so "mark it as resolved" is that decision.
+    ("verify", re.compile(r"\bverify\b.{0,20}\b(?:resolution|fix)\b|\b(?:mark|set|flag)\b.{0,20}\b(?:resolved|fixed)\b",
+                          re.IGNORECASE)),
     ("assign", re.compile(r"\bassign\b.{0,30}\b(?:to|owner|team)\b", re.IGNORECASE)),
 ]
 EXPLAIN = re.compile(r"\b(?:explain|why|how did you|how do you know|what (?:does|did|do) (?:that|this|it|they) mean|what does .{1,30} mean|"
@@ -115,7 +146,8 @@ STATUS = re.compile(r"\b(?:status|progress|are you (?:done|finished|still)|is it
                     r"(?:happening|going on)|what have you (?:found|done)|any (?:update|news|progress)|update me|so far|where do we stand)\b",
                     re.IGNORECASE)
 INCIDENT_QUERY = re.compile(
-    r"\b(?:severity|priority|assigned|owner|who(?:'s| is) (?:working|on|handling)|when (?:was|did)|reported|opened|title|description|"
+    r"\b(?:severity|priority|assigned|owner|who owns|who(?:'s| is) (?:working|on|handling)|when (?:was|did)|reported|opened|title|"
+    r"description|"
     r"which sites?|affected (?:sites?|services?|devices?|users|assets)|impact|current diagnosis|root cause|what(?:'s| is) (?:causing|wrong)|"
     r"what happened|summar(?:y|ize|ise)|overview|tell me about (?:the |this )?incident|incident details|about (?:this|the) incident|"
     r"fault domain|escalations?|classification|next steps?|what should (?:i|we) do|recommend\w*|this incident|the incident|"
@@ -334,6 +366,18 @@ class Planner:
                 if arguments is None:
                     missing.append(f"{topic}:site")
                     continue
+                window = data_window(context.scenario_id) if topic == "timeline" else None
+                asked = requested_time(text, window[0]) if window else None
+                if asked == "zone":
+                    missing.append("timeline:zone:")
+                    continue
+                if asked:
+                    start, end, when = asked
+                    low, high = max(start or window[0], window[0]), min(end or window[1], window[1])
+                    if low >= high:
+                        missing.append(f"timeline:time:{when}")
+                        continue
+                    arguments |= {"start": f"{low:%Y-%m-%dT%H:%M:%SZ}", "end": f"{high:%Y-%m-%dT%H:%M:%SZ}"}
                 scope = arguments.get("device_id") or arguments.get("site_id") or "the whole network"
                 calls.append(PlannedCall(tool=tool, arguments=arguments, reason=f"Read the {label} for {scope}"))
                 continue
@@ -445,15 +489,106 @@ def step_number(text: str, context: ConversationContext) -> int | None:
 
 
 def supplies_context(entities: Entities, text: str) -> bool:
-    """A short reply that mostly names where or what ("New York and Singapore", "the ERP at Bengaluru")."""
-    named = entities.site_ids or entities.device_ids or entities.services or entities.unaffected_site_ids
+    """A short reply that mostly names where or what ("New York and Singapore", "the ERP at Bengaluru"), or rules something
+    out ("it's not DNS")."""
+    named = entities.site_ids or entities.device_ids or entities.services or entities.unaffected_site_ids or services_ruled_out(text)
     return bool(named) and len(text.split()) <= 12
 
 
+def clock_time(day: datetime, hour: str, minute: str | None, ampm: str | None) -> datetime:
+    value, minutes = int(hour), int(minute or 0)
+    if ampm:
+        value = (value % 12) + (12 if ampm.lower().startswith("p") else 0)
+    return datetime.combine(day.date(), time(value % 24, minutes), tzinfo=day.tzinfo)
+
+
+def requested_time(text: str, day: datetime) -> tuple[datetime | None, datetime | None, str] | str | None:
+    """The window a timeline question asks about, on the telemetry's day and in UTC (the telemetry's clock). None when no time
+    is asked; "zone" when another time zone is named, which is not converted."""
+    for match in CLOCK.finditer(text):
+        prep, ampm = (match.group("prep") or "").lower(), match.group("ampm")
+        if not (match.group("m") or ampm or prep):
+            continue  # a bare number is not a time ("SIN-RTR-01", "2 sites")
+        zone = (match.group("zone") or "").lower()
+        if zone and zone not in ("utc", "gmt", "z"):
+            return "zone"
+        first = clock_time(day, match.group("h"), match.group("m"), ampm)
+        if match.group("h2"):
+            second = clock_time(day, match.group("h2"), match.group("m2"), match.group("ampm2") or ampm)
+            return first, second, f"{first:%H:%M} to {second:%H:%M} UTC"
+        if prep in ("since", "after", "from"):
+            return first, None, f"after {first:%H:%M} UTC"
+        if prep in ("before", "by"):
+            return None, first, f"before {first:%H:%M} UTC"
+        return first - AROUND, first + AROUND, f"{first:%H:%M} UTC"
+    return None
+
+
+def data_window(scenario_id: str | None) -> tuple[datetime, datetime] | None:
+    try:
+        scenario = load_scenario(scenario_id).scenario if scenario_id else None
+    except Exception:  # an unknown scenario has no window; the tools report it
+        return None
+    return (scenario.window_start, scenario.window_end) if scenario else None
+
+
+def compared_sites(body: str, entities: Entities, context: ConversationContext) -> list[str] | None:
+    """The two sites a comparison is about: named ones first, else "the two sites" being discussed. None when the message is
+    not a site comparison ("the difference between OSPF and BGP"); an empty list when it is unclear which two."""
+    if not COMPARE.search(body) or not COMPARE_ASKED.search(body) or entities.symptoms:
+        return None
+    named = list(dict.fromkeys(entities.site_ids + entities.unaffected_site_ids))
+    if len(named) >= 2:
+        return named[:2]
+    if not named and not SITE_WORDS.search(body):
+        return None
+    if named:
+        others = [site for site in context.site_ids if site != named[0]]
+        return [named[0], others[0]] if len(others) == 1 else []
+    discussed = list(dict.fromkeys(context.site_ids + context.unaffected_site_ids))
+    return list(context.site_ids) if len(context.site_ids) == 2 else discussed if len(discussed) == 2 else []
+
+
+def unsupported_protocol(body: str) -> str | None:
+    match = UNSUPPORTED_PROTOCOL.search(body)
+    if match is None:
+        return None
+    name = (match.group(1) or match.group(2)).lower()
+    if match.group(2) and not match.group(2).startswith("RIP"):  # "rip" in lower case is a verb, not the protocol
+        return None
+    return UNSUPPORTED_PROTOCOLS.get(name)
+
+
+def referred_device(body: str, context: ConversationContext, index: TopologyIndex) -> str | None:
+    """The device "the switch" or "the router" means: that role at the site of the device in focus, or the only site discussed."""
+    match = REFERENCE_ROLE.search(body)
+    if match is None:
+        return None
+    site = index.device_site(context.focus_device_id) if context.focus_device_id else (
+        context.site_ids[0] if len(context.site_ids) == 1 else None)
+    if site is None:
+        return None
+    return index.site_device(site, DeviceRole.ACCESS_SWITCH if match.group(1).lower() == "switch" else DeviceRole.WAN_EDGE)
+
+
+def unknown_devices_in(body: str, index: TopologyIndex) -> list[str]:
+    return list(dict.fromkeys(name.upper() for name in DEVICE_SHAPE.findall(body) if name.upper() not in index.devices))[:3]
+
+
 def classify(text: str, context: ConversationContext, index: TopologyIndex) -> IntentResult:
+    result = classify_message(text, context, index)
+    result.unknown_devices = unknown_devices_in(" ".join(text.split()), index)
+    return result
+
+
+def classify_message(text: str, context: ConversationContext, index: TopologyIndex) -> IntentResult:
     raw = " ".join(text.split())
     body = strip_greeting(raw)
     entities = extract(body or raw, index)
+    if not entities.device_ids and not entities.site_ids:
+        referred = referred_device(body, context, index)
+        if referred:
+            entities.device_ids = [referred]
 
     def result(intent: Intent, confidence: str = "high", **extra) -> IntentResult:
         return IntentResult(intent=intent, confidence=confidence, source=extra.pop("source", "rules"), entities=entities, **extra)
@@ -473,6 +608,8 @@ def classify(text: str, context: ConversationContext, index: TopologyIndex) -> I
             return result(Intent.CONFIRMATION, source="pending_action")
         if NEGATE.search(body) and len(body.split()) <= 8:
             return result(Intent.DECLINE, source="pending_action")
+    elif NEGATE.search(body) and HOLD.search(body) and len(body.split()) <= 8:
+        return result(Intent.DECLINE)
     if DETAIL.match(body) or TECHNICAL.match(body):
         return result(Intent.DETAIL)
     if WHY.match(body):
@@ -509,6 +646,15 @@ def classify(text: str, context: ConversationContext, index: TopologyIndex) -> I
         return result(Intent.COMMANDS)
     if scan_requested(body):
         return result(Intent.PROTOCOL_CHECK, protocols=["traffic"], scan_refused=True)
+    unsupported = unsupported_protocol(body)
+    if unsupported and not DEFINITION.match(body) and (REQUEST_CUE.search(body) or CHECK_CUE.search(body)):
+        return result(Intent.TARGETED_DIAGNOSTIC, unsupported_protocol=unsupported)
+    if unknown_devices_in(body, index) and not entities.device_ids and not entities.symptoms and (
+            REQUEST_CUE.search(body) or SAME_FOR.match(body)):
+        return result(Intent.TARGETED_DIAGNOSTIC)
+    pair = compared_sites(body, entities, context)
+    if pair is not None:
+        return result(Intent.TARGETED_DIAGNOSTIC, compare=True, compare_sites=pair)
     protocols = protocol_request(body)
     if protocols:
         return result(Intent.PROTOCOL_CHECK, protocols=protocols, rerun=bool(RERUN.search(body)))
@@ -524,6 +670,8 @@ def classify(text: str, context: ConversationContext, index: TopologyIndex) -> I
     if FULL_DIAGNOSIS.search(body):
         return result(Intent.FULL_DIAGNOSIS, rerun=bool(RERUN.search(body)))
 
+    if INCIDENT_ID.search(body) and not (entities.device_ids or entities.symptoms):
+        return result(Intent.INCIDENT_QUERY)
     if context.incident_id and WHAT_HAPPENED.match(body) and not (entities.device_ids or entities.site_ids):
         return result(Intent.INCIDENT_QUERY)
     topics = topics_in(body)
@@ -555,8 +703,10 @@ def classify(text: str, context: ConversationContext, index: TopologyIndex) -> I
             calls, missing, _ = Planner(index).plan(body, ["availability"], entities, context)
             return result(Intent.TARGETED_DIAGNOSTIC, "medium", topics=["availability"], planned_calls=calls, missing=missing,
                           rerun=bool(RERUN.search(body)))
-    if KNOWLEDGE.search(body) or (definition and (topics or re.search(r"\b(?:ospf|bgp|vlan|802\.1x|dhcp|dns|wan|mpls|nat|acl|subnet|"
-                                                                      r"latency|jitter|crc|mtu|sla)\b", body, re.IGNORECASE))):
+    # "what is the status?" asks how things stand, not for a definition of "status".
+    asks_definition = definition and not STATUS.search(body)
+    if KNOWLEDGE.search(body) or (asks_definition and (topics or re.search(r"\b(?:ospf|bgp|vlan|802\.1x|dhcp|dns|wan|mpls|nat|acl|subnet|"
+                                                                          r"latency|jitter|crc|mtu|sla)\b", body, re.IGNORECASE))):
         return result(Intent.KNOWLEDGE)
     if STATUS.search(body) and not entities.device_ids:
         return result(Intent.STATUS)

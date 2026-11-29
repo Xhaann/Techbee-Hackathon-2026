@@ -125,7 +125,12 @@ function JourneyResult({ journey }: { journey: Journey }) {
                   </p>
                 ) : null}
                 {hop.policy ? (
-                  <p className={cn("mt-1 truncate text-[11.5px]", hop.policy.action === "deny" ? "text-red" : "text-green")}>
+                  <p
+                    className={cn(
+                      "mt-1 truncate text-[11.5px]",
+                      hop.policy.action === "deny" ? "text-red" : hop.policy.action === "allow" ? "text-green" : "text-amber",
+                    )}
+                  >
                     {hop.policy.action} · {hop.policy.name}
                   </p>
                 ) : null}

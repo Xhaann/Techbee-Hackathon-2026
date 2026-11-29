@@ -1,17 +1,20 @@
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from ipaddress import IPv4Network
+from typing import TypeVar
 
 from app.engine.executor import ToolCallRecord, ToolExecutor
 from app.network.aliases import aliases_for
 from app.engine.schema import DiagnosisRequest
-from app.network.models import DeviceRole, NetworkTopology, SiteType
+from app.network.models import DeviceRole, LinkType, NetworkTopology, SiteType
 from app.network.repository import load_scenario
 
 SERVICE_KEYWORDS = (
-    (DeviceRole.DNS_SERVER, re.compile(r"\b(dns|resolv\w*|by name|host ?names?|name resolution)\b", re.IGNORECASE)),
+    # "resolved" and "resolve this/the issue" are incident lifecycle words ("mark it as resolved"), not name resolution.
+    (DeviceRole.DNS_SERVER, re.compile(r"\b(dns|resolv(?!ed\b|es?\s+(?:this|that|it|the\s+(?:issue|problem|incident|outage|ticket))\b)\w*"
+                                       r"|by name|host ?names?|name resolution)\b", re.IGNORECASE)),
     (DeviceRole.DHCP_SERVER, re.compile(r"\b(dhcp|ip address(es)?|self-assigned|169\.254|obtain an? (ip|address))\b", re.IGNORECASE)),
     (DeviceRole.AUTHENTICATION_SERVER, re.compile(r"\b(802\.1x|dot1x|authenticat\w*|radius)\b", re.IGNORECASE)),
 )
@@ -24,20 +27,94 @@ CHANGE_WORDS = re.compile(r"\b(?:change[sd]?|clean-?up|cleanup|upgrade[sd]?|main
                           re.IGNORECASE)
 
 
-UNAFFECTED = r"[^.;,]{0,30}\b(unaffected|not affected|working normally|works normally|is fine)\b"
+# A remark about one site or service ends at punctuation, a contrast, a negation or a complaint of its own, so in
+# "Singapore is down but NYC is fine" or "Singapore is not working" the "fine"/"working" never describes Singapore.
+CLAUSE_BREAK = (r"\b(?:but|while|whereas|although|though|however|yet|not|no|never|cannot|down|offline|outage|unreachable|slow|lost"
+                r"|unable|fail\w*|broken|dropp\w*|choppy|timeouts?|issues?|problems?|complain\w*)\b|n['’]t\b")
+SAME_CLAUSE = rf"(?:(?!{CLAUSE_BREAK})[^.;,!?])"
+UNAFFECTED = rf"{SAME_CLAUSE}{{0,30}}\b(unaffected|not affected|working normally|works normally|is fine|are fine)\b"
+# A "fine" qualified straight after is not fine: "VPN up but failing its probe", "fine except for the ERP".
+QUALIFIED = re.compile(r"^\s*,?\s*(?:but|except|though|although|yet|apart from|other than|only)\b", re.IGNORECASE)
+# A plain statement about the site itself, enough to correct an earlier complaint in the same message: "NYC is fine",
+# "Singapore users are unaffected", "New York works normally again". A "fine" further along ("Bengaluru Other offices fine")
+# is about something else and corrects nothing.
+STRONG_FINE = re.compile(
+    r"^\s*(?:(?:users|staff|people|office|branch|site|team)\s+)?(?:(?:is|are|was|were|'s|seems?|looks?|remains?|stays?)\s+)?"
+    r"(?:(?:now|actually|still|really|all|back)\s+)?(?:fine|ok|okay|unaffected|not affected|healthy|normal"
+    r"|working(?:\s+(?:normally|fine))?|works(?:\s+(?:normally|fine))?)\b(?:\s+(?:again|now|too))?", re.IGNORECASE)
+# The name is excluded or corrected by what comes just before it: "everyone except Singapore", "Bengaluru, not Singapore".
+NEGATED_BEFORE = re.compile(r"(?:\b(?:except(?: for)?|apart from|other than|but not|not including|excluding|not|rather than|instead of)"
+                            r"|\b(?:is|are|was|were)n['’]t)\s+(?:the\s+)?$", re.IGNORECASE)
+# A service the report rules out: "DNS is fine", "the DNS server works", "DNS is not the problem".
+SERVICE_FINE = re.compile(
+    r"^\s*(?:(?:lookups?|resolution|queries|servers?|service|leases?|access)\s+)?(?:is|are|seems?|looks?|still|remains?|stays?)?\s*"
+    r"(?:fine|ok|okay|unaffected|not affected|healthy|normal|working(?: normally| fine)?|works?(?: normally| fine)?"
+    r"|not the (?:problem|issue|cause)|isn['’]t the (?:problem|issue|cause))"
+    r"(?=\s*(?:$|[.;,!)]|\b(?:and|but|so|too|though|now)\b))", re.IGNORECASE)
+# Keywords that are verbs: "names do not resolve" says DNS is failing, so a negation before them rules nothing out.
+SERVICE_VERB = re.compile(r"^(?:resolv|authenticat|obtain)", re.IGNORECASE)
+
+
+def corrects(text: str, start: int, end: int) -> bool:
+    """This mention of a site plainly says it is fine or excludes it ("NYC is fine", "Bengaluru, not Singapore")."""
+    if NEGATED_BEFORE.search(text[:start]):
+        return True
+    match = STRONG_FINE.match(text[end:])
+    if match is None:
+        return False
+    rest = text[end + match.end():]
+    return not QUALIFIED.match(rest) and not re.match(r"^\s*\?", rest)
+
+
+def affected_by_mentions(mentions: list[tuple[bool, bool]]) -> bool | None:
+    """mentions: (affected, corrects) for each mention of one site, in order. A site is affected when some mention says so and no
+    later mention corrects it; a site only ever mentioned as fine is not. None when it is not mentioned."""
+    if not mentions:
+        return None
+    last = max((i for i, (affected, _) in enumerate(mentions) if affected), default=None)
+    return last is not None and not any(correction for _, correction in mentions[last + 1:])
+
+
+def site_mentions_in(text: str, terms: tuple[str, ...]) -> list[tuple[bool, bool]]:
+    spans: dict[int, int] = {}
+    for term in terms:
+        for match in re.finditer(rf"\b{re.escape(term)}\b", text, re.IGNORECASE):
+            spans[match.start()] = max(spans.get(match.start(), 0), match.end())
+    mentions = []
+    for start, end in sorted(spans.items()):
+        fine = re.match(UNAFFECTED, text[end:], re.IGNORECASE)
+        unaffected = bool(fine and not QUALIFIED.match(text[end + fine.end():])) or bool(NEGATED_BEFORE.search(text[:start]))
+        mentions.append((not unaffected, unaffected and corrects(text, start, end)))
+    return mentions
 
 
 def mentioned_as_unaffected(text: str, terms: tuple[str, ...]) -> bool:
-    return any(re.match(UNAFFECTED, text[match.end():], re.IGNORECASE)
-               for term in terms for match in re.finditer(rf"\b{re.escape(term)}\b", text, re.IGNORECASE))
+    return affected_by_mentions(site_mentions_in(text, terms)) is False
 
 
 def mentioned_as_affected(text: str, terms: tuple[str, ...]) -> bool:
-    for term in terms:
-        for match in re.finditer(rf"\b{re.escape(term)}\b", text, re.IGNORECASE):
-            if not re.match(UNAFFECTED, text[match.end():], re.IGNORECASE):
-                return True
-    return False
+    return affected_by_mentions(site_mentions_in(text, terms)) is True
+
+
+Service = TypeVar("Service")
+
+
+def service_ruled_out(text: str, match: re.Match[str]) -> bool:
+    if not SERVICE_VERB.match(match.group(0)) and NEGATED_BEFORE.search(text[:match.start()]):
+        return True
+    return SERVICE_FINE.match(text[match.end():]) is not None
+
+
+def mentions_service(pattern: re.Pattern[str], text: str) -> bool:
+    """True when the text names the service as part of the problem; a mention that rules it out ("it's not DNS",
+    "DNS is fine") doesn't count. A question ("is DNS fine?") rules nothing out."""
+    return any(not service_ruled_out(text, match) for match in pattern.finditer(text))
+
+
+def ruled_out_services(text: str, patterns: Mapping[Service, re.Pattern[str]]) -> list[Service]:
+    """Services the text mentions only to rule them out."""
+    return [service for service, pattern in patterns.items()
+            if pattern.search(text) and not mentions_service(pattern, text)]
 
 
 class DiagnosisRequestError(ValueError):
@@ -76,7 +153,7 @@ def resolve_context(request: DiagnosisRequest, topology: NetworkTopology) -> Inc
     else:
         sites = [site.site_id for site in topology.sites
                  if mentioned_as_affected(request.description, (site.site_id, site.name, site.city, *aliases_for(site.site_id)))]
-    role = next((role for role, pattern in SERVICE_KEYWORDS if pattern.search(request.description)),
+    role = next((role for role, pattern in SERVICE_KEYWORDS if mentions_service(pattern, request.description)),
                 DeviceRole.APPLICATION_SERVER)
     target = sorted(device.device_id for device in topology.devices if device.role == role)[0]
     return IncidentContext(sites=sites, target_device_id=target, target_role=role, onset=data_onset(request.scenario_id),
@@ -122,6 +199,19 @@ class RuleBasedPlanner:
                 if device and device not in gateways:
                     gateways.append(device)
         return gateways
+
+    def upstream_router(self, site: str) -> str | None:
+        """The router at the far end of the site's WAN link."""
+        router = self.site_device(site, DeviceRole.WAN_EDGE)
+        link = next((l for l in self.links.values() if l.link_type == LinkType.WAN and router in (l.a_device_id, l.b_device_id)), None)
+        if router is None or link is None:
+            return None
+        return link.b_device_id if link.a_device_id == router else link.a_device_id
+
+    @staticmethod
+    def site_timeouts(records: list[ToolCallRecord], site: str) -> bool:
+        return any(record.succeeded and record.arguments.get("site_id") == site
+                   and any(finding.code == "DNS_TIMEOUTS" for finding in record.result.findings) for record in records)
 
     def upstream_failures(self, records: list[ToolCallRecord]) -> bool:
         """DNS answers our own names but not internet names: the servers cannot get out."""
@@ -236,3 +326,10 @@ class RuleBasedPlanner:
             executor.execute("get_device_logs", {"device_id": switch, "min_severity": "warning"})
         if self.context.target_role == DeviceRole.AUTHENTICATION_SERVER:
             executor.execute("get_device_logs", {"device_id": target, "min_severity": "warning"})
+        # The site's clients time out although the path from the site is up: check that replies can get back, i.e. how the
+        # site's upstream router routes the site's own addresses (a more specific route elsewhere breaks only some hosts).
+        if not sufficient() and record and record.succeeded and record.result.data["status"] == "reachable" and network \
+                and self.site_timeouts(services, primary):
+            upstream = self.upstream_router(primary)
+            if upstream:
+                executor.execute("get_routing_state", {"device_id": upstream, "prefix": network})

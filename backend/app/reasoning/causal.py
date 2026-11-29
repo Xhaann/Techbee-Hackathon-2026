@@ -91,7 +91,7 @@ def build_graph(evidence: list[EvidenceItem], onset: datetime | None) -> CausalG
         for effect in items:
             if cause.evidence_id == effect.evidence_id:
                 continue
-            mechanism = next((m for m in MECHANISMS if m.cause.match(cause.code) and m.effect.match(effect.code)), None)
+            mechanism = next((m for m in MECHANISMS if m.causes(cause) and m.effect.match(effect.code)), None)
             if mechanism is None:
                 continue
             seconds = lag(cause, effect)

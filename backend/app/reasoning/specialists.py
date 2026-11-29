@@ -12,15 +12,16 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any
 
+from app.engine.correlation import STP_CHANGE_BURST  # a couple of topology changes is normal port activity
 from app.engine.evidence import build_catalog
 from app.engine.executor import MAX_TOOL_CALLS, ToolCallRecord, ToolExecutor
 from app.engine.schema import EvidenceItem, FaultDomain
-from app.network.models import DeviceRole
-from app.network.repository import load_topology
+from app.network.models import DeviceRole, LinkType
+from app.network.repository import load_scenario, load_topology
 from app.reasoning.causal import localise
 from app.reasoning.commands import SERVICE_PORT, SERVICE_SERVER, commands_for, facts
 from app.reasoning.evidence_model import LABEL, likelihood
-from app.reasoning.inference import Posterior, percent
+from app.reasoning.inference import Posterior, calibrate, percent, posterior, supports_fault
 
 D = FaultDomain
 
@@ -76,8 +77,10 @@ def site_facts() -> dict[str, dict]:
         if vlans:
             first = vlans[0].subnet.network_address.packed
             network = str(ipaddress.ip_network(f"{first[0]}.{first[1]}.0.0/16"))
+        edge = next((d.device_id for d in topology.devices if d.site_id == site.site_id and d.role == DeviceRole.WAN_EDGE), None)
+        wan = next((l for l in topology.links if l.link_type == LinkType.WAN and edge in (l.a_device_id, l.b_device_id)), None)
         out[site.site_id] = {
-            "edge": next((d.device_id for d in topology.devices if d.site_id == site.site_id and d.role == DeviceRole.WAN_EDGE), None),
+            "edge": edge, "upstream": None if wan is None else wan.b_device_id if wan.a_device_id == edge else wan.a_device_id,
             "switch": next((d.device_id for d in topology.devices if d.site_id == site.site_id and d.role == DeviceRole.ACCESS_SWITCH), None),
             "network": network, "user_host": next((str(v.subnet[100]) for v in vlans if v.vlan_id == 10), None),
         }
@@ -130,6 +133,9 @@ VAGUE_SYMPTOMS = [(re.compile(p, re.I), engines) for p, engines in [
 BENIGN_PREDICATE = re.compile(r"^\s*(?:(?:is|are|was|were|seems?|looks?|has been|have been|remains?|stays?|still)\s+){0,2}"
                               r"(?:fine|ok|okay|normal|working|unaffected|busy|stable|as usual)\b", re.I)
 PROTOCOL_RESERVE = 3
+# Follow-ups: checks the evidence collected so far calls for, which no plan made in advance could know to include. They take
+# the place of the last planned checks, so the budget never grows.
+FOLLOW_UP_SLOTS = 1
 
 
 def benign(after: str) -> bool:
@@ -166,6 +172,10 @@ class Specialist:
     domains: tuple[FaultDomain, ...] = ()
 
     def plan(self, scope: Scope) -> list[PlannedCheck]:
+        return []
+
+    def follow_up(self, scope: Scope, evidence: list[EvidenceItem], records: list[ToolCallRecord]) -> list[PlannedCheck]:
+        """Checks this specialist wants after seeing the evidence, when nothing collected so far supports a fault."""
         return []
 
     def protocol_plan(self, scope: Scope) -> list[PlannedCheck]:
@@ -233,6 +243,23 @@ class RoutingAgent(Specialist):
             checks.append(self.check("get_routing_state", {"device_id": edge}, f"Which routes does {edge} hold?", D.ROUTING))
         return checks
 
+    def follow_up(self, scope: Scope, evidence: list[EvidenceItem], records: list[ToolCallRecord]) -> list[PlannedCheck]:
+        """The site's path works, yet some of its clients time out: the forward-path checks cannot see the way back. Read the
+        routes the site's upstream router holds for the site's own addresses; a more specific route for part of them that
+        points elsewhere sends the replies to those hosts away, so only they fail."""
+        site = site_facts().get(scope.site or "", {})
+        switch, network, upstream = site.get("switch"), site.get("network"), site.get("upstream")
+        if not (switch and network and upstream):
+            return []
+        reachable = any(item.code == "PATH_REACHABLE" and item.device_id == switch for item in evidence)
+        timeouts = any(record.succeeded and record.tool == "get_dhcp_dns_status" and record.arguments.get("site_id") == scope.site
+                       and any(finding.code == "DNS_TIMEOUTS" for finding in record.result.findings) for record in records)
+        if not (reachable and timeouts):
+            return []
+        return [self.check("get_routing_state", {"device_id": upstream, "prefix": network},
+                           f"{scope.site}'s path works but some of its clients time out: does {upstream} send replies for part of "
+                           f"{network} somewhere else?", D.ROUTING)]
+
 
 class SecurityAgent(Specialist):
     name, title, domains = "security", "Security specialist", (D.FIREWALL, D.VLAN_AUTHENTICATION)
@@ -292,11 +319,56 @@ class TransportAgent(Specialist):
                                      f"Is {edge}'s WAN circuit losing packets?", D.WAN_ISP, D.INTERFACE_LINK))
         return checks
 
+    def follow_up(self, scope: Scope, evidence: list[EvidenceItem], records: list[ToolCallRecord]) -> list[PlannedCheck]:
+        """A congested link on the path is a symptom; what filled it is the cause. Ask the QoS engine what saturates the link
+        (one traffic source, or a queue or policy problem) instead of concluding on utilisation and drops alone. When a switch
+        at either end of the link logs loop signs, a loop is what fills it, and the switching specialist tests that instead."""
+        congested = congested_links(evidence)
+        if not congested or loop_signs(evidence, congested):
+            return []
+        available = collected(scope.scenario_id)
+        if available is not None and "qos" not in available:
+            return []
+        return [PlannedCheck(self.name, "analyze_protocol", {"protocol": "qos", **({"site_id": scope.site} if scope.site else {})},
+                             f"A link on the path from {scope.site or 'the affected sites'} is congested: what is filling it?",
+                             PROTOCOL_DOMAIN["qos"])]
+
 
 class SwitchingAgent(Specialist):
     """Phase 3: spanning tree, trunks and Wi-Fi. It has no core checks of its own; it acts only when the symptoms point at
-    layer 2 or wireless, through the protocol engines."""
+    layer 2 or wireless, through the protocol engines, or when a congested link's switch logs loop signs."""
     name, title, domains = "switching", "Switching and wireless specialist", (D.SWITCHING,)
+
+    def follow_up(self, scope: Scope, evidence: list[EvidenceItem], records: list[ToolCallRecord]) -> list[PlannedCheck]:
+        congested = congested_links(evidence)
+        if not congested or not loop_signs(evidence, congested):
+            return []
+        available = collected(scope.scenario_id)
+        if available is not None and "stp" not in available:
+            return []
+        return [PlannedCheck(self.name, "analyze_protocol", {"protocol": "stp", **({"site_id": scope.site} if scope.site else {})},
+                             "A congested link's switch logs MAC flaps or topology changes: is a layer-2 loop filling it?",
+                             PROTOCOL_DOMAIN["stp"])]
+
+
+CONGESTED_ENDS = re.compile(r"^Link \S+ \(([A-Z0-9-]+) \S+ <-> ([A-Z0-9-]+) ")
+
+
+def congested_links(evidence: list[EvidenceItem]) -> set[str]:
+    """The devices at both ends of every congested link on the path."""
+    ends: set[str] = set()
+    for item in evidence:
+        match = CONGESTED_ENDS.match(item.summary) if item.code == "PATH_SEGMENT_CONGESTED" else None
+        if match:
+            ends.update(match.groups())
+    return ends
+
+
+def loop_signs(evidence: list[EvidenceItem], devices: set[str]) -> bool:
+    """A MAC address flapping between ports, a new spanning-tree root, or a burst of topology changes on one of these devices."""
+    mine = [item for item in evidence if item.device_id in devices]
+    changes = sum(1 for item in mine if item.code == "STP_TOPOLOGY_CHANGE")
+    return any(item.code in ("MAC_FLAP", "STP_ROOT_CHANGE") for item in mine) or changes >= STP_CHANGE_BURST
 
 
 AGENTS: dict[str, Specialist] = {agent.name: agent for agent in (TransportAgent(), RoutingAgent(), SecurityAgent(), DnsDhcpAgent(),
@@ -354,20 +426,60 @@ class TeamRun:
     cancelled: bool = False
 
 
+def onset_of(scenario_id: str):
+    try:
+        return load_scenario(scenario_id).scenario.onset_at
+    except Exception:  # unknown scenario: the executor reports it; timing just isn't weighed
+        return None
+
+
+def follow_ups(scope: Scope, records: list[ToolCallRecord], planned: list[PlannedCheck]) -> list[PlannedCheck]:
+    """What the evidence so far calls for, in specialist priority order, when nothing collected yet supports a fault. A
+    follow-up already in the plan is not repeated."""
+    evidence = build_catalog(records)
+    if supports_fault(posterior(calibrate(evidence, onset_of(scope.scenario_id)))):
+        return []
+    known = {check.key for check in planned}
+    found: list[PlannedCheck] = []
+    for name in priority(scope):
+        for check in AGENTS[name].follow_up(scope, evidence, records):
+            if check.key not in known:
+                known.add(check.key)
+                found.append(check)
+    return found[:FOLLOW_UP_SLOTS]
+
+
 def investigate(scope: Scope, budget: int = MAX_TOOL_CALLS, observer=None, cancel_event: threading.Event | None = None,
                 evidence_offset: int = 0) -> TeamRun:
-    plan = coordinate(scope, budget)
+    planned = coordinate(scope, budget)
     executor = ToolExecutor(scope.scenario_id, max_calls=budget, observer=observer, cancel_event=cancel_event,
                             evidence_offset=evidence_offset)
     executed: list[PlannedCheck] = []
-    for check in plan:
-        if cancel_event is not None and cancel_event.is_set():
-            break
+
+    def stopped() -> bool:
+        return cancel_event is not None and cancel_event.is_set()
+
+    def run(check: PlannedCheck) -> None:
         record = executor.execute(check.tool, check.arguments)
         if record.status in ("executed", "failed"):
             executed.append(check)
-    return TeamRun(plan, executor.records, build_catalog(executor.records), executed,
-                   cancelled=bool(cancel_event and cancel_event.is_set()))
+
+    # The last planned checks wait until the others have run. If the evidence then calls for a follow-up, it takes their
+    # place in the budget; if not, they run as planned, so a plan the evidence does not question runs exactly as before.
+    split = len(planned) - min(len(planned), max(0, len(planned) + FOLLOW_UP_SLOTS - budget))
+    for check in planned[:split]:
+        if stopped():
+            break
+        run(check)
+    plan = list(planned)
+    if not stopped():
+        extra = follow_ups(scope, executor.records, planned)
+        plan = planned[:split] + extra + planned[split:]
+        for check in extra + planned[split:]:
+            if stopped() or executor.remaining <= 0:
+                break
+            run(check)
+    return TeamRun(plan, executor.records, build_catalog(executor.records), executed, cancelled=stopped())
 
 
 def review_all(evidence: list[EvidenceItem], result: Posterior, scope: Scope, ran: list[PlannedCheck],

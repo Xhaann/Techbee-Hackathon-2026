@@ -89,7 +89,9 @@ export function BarList({
               <span className="flex items-center gap-2">
                 <span
                   className="h-2 rounded-r-[4px] bg-chart transition-[width] duration-[860ms] ease-(--ease-spring)"
-                  style={{ width: bar.value ? `${Math.max(2, (bar.value / max) * 100)}%` : 0, maxWidth: "calc(100% - 36px)" }}
+                  // Lengths are proportional to the values within the room left beside the count label; capping only the
+                  // longest bars would make 4 of 6 look like 5 of 6.
+                  style={{ width: bar.value ? `max(2px, calc((100% - 36px) * ${bar.value / max}))` : 0 }}
                 />
                 <span className="font-mono text-[11.5px] tabular-nums text-ink-2">{bar.value}</span>
               </span>

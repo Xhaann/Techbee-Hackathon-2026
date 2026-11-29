@@ -19,6 +19,7 @@ from app.security.api import (
     RequestSizeLimitMiddleware,
     SecurityHeadersMiddleware,
 )
+from app.security.secrets import install_log_redaction
 
 
 @asynccontextmanager
@@ -38,6 +39,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 
 def create_app(settings: Settings) -> FastAPI:
+    install_log_redaction()
     docs_enabled = not settings.is_production
     app = FastAPI(
         title=settings.app_name,

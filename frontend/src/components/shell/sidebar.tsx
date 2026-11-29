@@ -249,7 +249,8 @@ function RecentDiagnoses({ pathname, onNavigate }: { pathname: string; onNavigat
             <RecentItem
               key={incident.incident_id}
               incident={incident}
-              city={siteCity(incident.site_ids[0], cities)}
+              // A multi-site incident names its first site and how many more, so it never reads as a single-site problem.
+              city={siteCity(incident.site_ids[0], cities) + (incident.site_ids.length > 1 ? ` +${incident.site_ids.length - 1}` : "")}
               active={pathname === `/diagnose/${incident.incident_id}`}
               onNavigate={onNavigate}
             />

@@ -61,6 +61,7 @@ export function IncidentHeader({ incident, site, subtitle }: { incident: Inciden
       <h1 className="mt-3 text-[clamp(26px,3.2vw,34px)] leading-[1.08] font-semibold tracking-[-0.035em] text-balance text-ink">{incident.title}</h1>
       <p className="mt-2 text-[14.5px] text-ink-2">
         {site?.name ?? siteId}
+        {incident.site_ids.length > 1 ? ` and ${incident.site_ids.length - 1} more site${incident.site_ids.length > 2 ? "s" : ""}` : ""}
         {subtitle ? ` · ${subtitle}` : ""}
       </p>
     </header>

@@ -7,8 +7,8 @@ Responsibilities are kept apart:
 - human-only actions are never performed here; they are surfaced for a person to approve in the workspace.
 """
 import asyncio
+import difflib
 import hashlib
-import logging
 import re
 import threading
 import time
@@ -23,15 +23,18 @@ from app.agent.tools import KNOWLEDGE_TOOL
 from app.conversation import assist
 from app.conversation.composer import ReplyComposer, grounding_issues
 from app.conversation.concepts import comparison, explain_concepts
-from app.conversation.digests import digest
-from app.conversation.entities import TopologyIndex, topology_index
-from app.conversation.intents import AFFIRM, TOPIC_LABEL, TOPIC_TOOL, USER_REPORT, WHAT_HAPPENED, Planner, classify, human_action_in
-from app.conversation.plain import FAULT_PLAIN, HEALTHY, Namer, capital, first_mention, ids_text, join, problem as problem_of, sentence
+from app.conversation.digests import adjacency_for, digest
+from app.conversation.entities import TopologyIndex, services_ruled_out, topology_index
+from app.conversation.intents import (AFFIRM, INCIDENT_ID, ROUTING_PROTOCOL, TOPIC_LABEL, TOPIC_TOOL, USER_REPORT, WHAT_HAPPENED,
+                                      Planner, classify, data_window, human_action_in)
+from app.conversation.plain import (FAULT_PLAIN, HEALTHY, Namer, capital, first_mention, ids_text, join, problem as problem_of,
+                                    sentence, split_cause)
 from app.conversation.plain import lower_first as plain_lower
 from app.conversation.models import (
     Attachment,
     Clarification,
     ConversationContext,
+    Entities,
     EvidenceReference,
     ExecutionSummary,
     GeneratedBy,
@@ -55,7 +58,7 @@ from app.engine.evidence import build_catalog
 from app.engine.executor import MAX_TOOL_CALLS, ToolCallRecord, ToolExecutor
 from app.engine.planner import DiagnosisRequestError
 from app.engine.registry import REGISTRY
-from app.engine.schema import Diagnosis, EvidenceItem, EvidenceType
+from app.engine.schema import Diagnosis, EvidenceItem, EvidenceType, FaultDomain
 from app.incidents.models import Incident, IncidentFilter
 from app.knowledge.retrieval import KnowledgeQuery, render
 from app.network.models import DeviceRole, PathService
@@ -66,9 +69,9 @@ from app.reasoning.inference import percent
 from app.reasoning.report import ReasoningReport, analyze
 from app.reasoning.specialists import AGENTS, PlannedCheck, Scope, checks_from_records, investigate as team_investigate
 from app.security.permissions import HUMAN_ONLY, Permission, Principal
-from app.security.secrets import redact
+from app.security.secrets import redact, redacting_logger
 
-logger = logging.getLogger(__name__)
+logger = redacting_logger(__name__)
 
 MAX_NOTES = 6
 MAX_FACT_EVIDENCE = 12
@@ -151,6 +154,7 @@ HUMAN_ACTIONS: dict[str, tuple[str, Permission, str]] = {
     "verify": ("Verify the resolution", Permission.VERIFY_RESOLUTIONS, "Verify resolution"),
     "assign": ("Assign the incident", Permission.UPDATE_INCIDENTS, "Edit details"),
 }
+MAX_SESSION_RECORDS = 50
 SAVEABLE = {"acknowledged", "investigating", "diagnosed", "escalated", "monitoring"}
 StepStatus = Literal["executed", "failed", "rejected", "duplicate", "cancelled"]
 # How deep a reply goes. Brief is the default; "why" questions get the reasons; "show the evidence" gets the technical list.
@@ -547,7 +551,8 @@ class ConversationService:
             context.unaffected_site_ids = [site for site in context.unaffected_site_ids if site not in entities.site_ids]
             context.site_ids = list(dict.fromkeys(context.site_ids + entities.site_ids))[:5]
             context.device_ids = list(dict.fromkeys(context.device_ids + entities.device_ids))[:10]
-            context.services = list(dict.fromkeys(context.services + entities.services))[:5]
+            ruled_out = services_ruled_out(turn.user.content) if turn.action is None else []
+            context.services = [s for s in dict.fromkeys(context.services + entities.services) if s not in ruled_out][:5]
             context.symptoms = list(dict.fromkeys(context.symptoms + entities.symptoms))[:10]
             context.scope = entities.scope or context.scope
             context.timeframe = entities.timeframe or context.timeframe
@@ -561,8 +566,9 @@ class ConversationService:
                                  Intent.EVIDENCE_EXPLANATION, Intent.CAPABILITIES, Intent.KNOWLEDGE, Intent.INCIDENT_QUERY,
                                  Intent.CANCELLATION, Intent.HYPOTHESIS_CHECK, Intent.CLARIFICATION):
             context.pending_action = None
-        if intent.intent in (Intent.FULL_DIAGNOSIS, Intent.TARGETED_DIAGNOSTIC, Intent.HUMAN_ACTION, Intent.CONFIRMATION,
-                             Intent.DECLINE):
+        # Declining an offer drops the question that came with it; "don't run anything yet" with nothing offered keeps it open.
+        if intent.intent in (Intent.FULL_DIAGNOSIS, Intent.TARGETED_DIAGNOSTIC, Intent.HUMAN_ACTION, Intent.CONFIRMATION) or (
+                intent.intent == Intent.DECLINE and intent.source == "pending_action"):
             context.pending_clarification = None
 
     async def finish(self, turn: Turn, outcome: Outcome) -> TurnResult:
@@ -982,7 +988,11 @@ class ConversationService:
             verb, pronoun = ("aren't", "they're") if len(mentions) > 1 else ("isn't", "it's")
             return (f"No, nothing confirms an attack. {capital(join(mentions))} in the report {verb} covered by any evidence yet, "
                     f"so {pronoun} neither confirmed nor ruled out.")
-        return "No, nothing I've collected points to an attack."
+        # No security check has run, so the answer can't be "no": an attack is neither confirmed nor ruled out.
+        collected = any(i.evidence for i in turn.state.investigations.values()) or bool(turn.incident and turn.incident.active_diagnosis)
+        if collected:
+            return "Nothing I've collected points to an attack, but no security check has run here, so it isn't ruled out."
+        return "I can't tell yet: nothing has been checked here, so an attack is neither confirmed nor ruled out."
 
     def suggested_engines(self, turn: Turn) -> list[str]:
         """Protocol checks that fit what users report, when the core diagnosis found nothing. The primary symptom picks one;
@@ -1138,9 +1148,14 @@ class ConversationService:
             lead = (f"Nothing points at a cause yet, so {'these' if count != 1 else 'this'} {steps} "
                     f"follow{'' if count != 1 else 's'} from {self.basis(grounds, plan)}.")
         notes = []
-        if grounds.status == "unknown" and plan.ruled_out:
-            ids = [e for site_ids in plan.ruled_out.values() for e in site_ids]
-            notes.append(f"I left out routing checks for {self.namer.sites(plan.ruled_out)} because the path from there works "
+        # Say which routing checks were left out because a site's path works. With a known cause they are left out only when
+        # the cause is somewhere else (plan_checks keeps them for a site the fault implicates), so check what the steps hold.
+        left_out = {site: ids for site, ids in plan.ruled_out.items()
+                    if grounds.status == "unknown" or not any(c.domain == FaultDomain.ROUTING and self.index.device_site(c.device_id) == site
+                                                              for c in plan.commands)}
+        if left_out:
+            ids = [e for site_ids in left_out.values() for e in site_ids]
+            notes.append(f"I left out routing checks for {self.namer.sites(left_out)} because the path from there works "
                          f"({ids_text(ids)}).")
         for item in plan.telemetry_gaps[:1]:
             notes.append(f"Telemetry from {self.namer.device(item.device_id)} is missing ({item.evidence_id}), so the data can't "
@@ -1348,6 +1363,12 @@ class ConversationService:
         if incident is None:
             return Outcome(template="This conversation isn't linked to an incident. Open one from the incidents list, or describe what users "
                                     "are seeing and I'll help from there.", facts=self.facts(turn, "incident_question"))
+        named = sorted({match.group(0).upper() for match in INCIDENT_ID.finditer(turn.user.content)} - {incident.incident_id})
+        if named:
+            # Another incident is never looked up from here, so this never reveals whether it exists or who can see it.
+            return Outcome(template=f"This conversation is about {incident.incident_id}, so I can only answer about that one. To ask "
+                                    "about another incident, open it from the incidents list and start the assistant there.",
+                           facts=self.facts(turn, "incident_question"), use_model=False)
         text = turn.user.content.lower()
         actions: list[SuggestedAction] = []
         evidence: list[EvidenceReference] = []
@@ -1356,8 +1377,11 @@ class ConversationService:
             template = (f"{incident.incident_id} is **{incident.severity.value}** severity ({incident.severity_source.value}) and priority "
                         f"**{incident.priority.value.upper()}** ({incident.priority_source.value}). Changing either is a human decision.")
         elif re.search(r"assign|owner|who", text):
-            team = incident.assigned_team or "no team"
-            template = f"{incident.incident_id} is assigned to {team}" + (f", owner {incident.assigned_owner}." if incident.assigned_owner else ".")
+            team, owner = incident.assigned_team, incident.assigned_owner
+            template = (f"{incident.incident_id} is assigned to {team}, owner {owner}." if team and owner else
+                        f"{incident.incident_id} is assigned to {team}; no owner is set." if team else
+                        f"{incident.incident_id} is owned by {owner}; no team is set." if owner else
+                        f"{incident.incident_id} isn't assigned to a team or an owner yet.")
         elif re.search(r"escalat", text):
             open_items = [e for e in incident.escalations if e.status.value in ("recommended", "assigned")]
             template = (f"There are {len(incident.escalations)} escalations on {incident.incident_id}, {len(open_items)} still open."
@@ -1487,7 +1511,7 @@ class ConversationService:
             return await self.on_full_diagnosis(turn)
         entities = turn.intent.entities
         supplied = entities.scope or entities.timeframe or entities.site_ids or entities.device_ids or entities.services \
-            or entities.unaffected_site_ids
+            or entities.unaffected_site_ids or services_ruled_out(turn.user.content)
         if pending is None and not supplied:
             return await self.on_general(turn)
         if pending is None and not (context.symptoms or context.notes or turn.incident is not None):
@@ -1513,6 +1537,10 @@ class ConversationService:
             found = (f" and pointed to {FAULT_PLAIN.get(summary.fault_domain, 'a fault')} at "
                      f"{(summary.confidence or 'unknown').replace('_', ' ')} confidence"
                      if summary.fault_domain and summary.fault_domain != "unknown" else "")
+            ran = [i.summary() for i in state.investigations.values()]
+            if len(ran) > 1:
+                total = sum(item.tool_calls for item in ran)
+                parts.append(f"I've run {len(ran)} checks here so far, {total} read-only call{'s' if total != 1 else ''} in all.")
             parts.append(f"The last {kind} here {ended} after {calls} read-only call{'s' if calls != 1 else ''}{found}.")
             details = (f"Last investigation: {latest.investigation_id} ({latest.kind}, {summary.status}), {calls} tool calls, "
                        f"{summary.evidence_count} evidence items.")
@@ -1893,6 +1921,15 @@ class ConversationService:
         elif what == "site":
             options = [self.index.site_names[s] for s in sorted(self.index.site_names)]
             question = f"Which site should I check for {TOPIC_LABEL[topic]}?"
+        elif what in ("time", "zone"):
+            window = data_window(context.scenario_id)
+            covers = (f"covers {window[0]:%H:%M} to {window[1]:%H:%M} UTC on {window[0].day} {window[0]:%b}" if window
+                      else "has no time window I can read")
+            question = (f"The telemetry for this incident {covers}, so nothing is recorded at {device}. Which time in that window "
+                        "should I look at?" if what == "time" else
+                        f"The telemetry's clock is UTC and I don't convert other time zones. The data {covers}; what time is that "
+                        "in UTC?")
+            options, device = [], ""
         else:
             options = []
             question = "Between which two points should I check reachability? For example \"from SIN-SW-01 to DC1-SRV-APP-01\"."
@@ -1902,11 +1939,117 @@ class ConversationService:
         return Outcome(template=question, facts=self.facts(turn, "clarification_needed", clarification=clarification.model_dump()),
                        clarification=clarification)
 
+    def unsupported_protocol_reply(self, turn: Turn) -> Outcome:
+        name = turn.intent.unsupported_protocol
+        context = turn.state.context
+        device = next(iter(turn.intent.entities.device_ids), None) or context.focus_device_id
+        template = (f"There's no {name} data in the collected telemetry, so I can't check {name}, and I won't run a different check "
+                    "in its place. The routing data here covers OSPF and BGP sessions and routing tables.")
+        actions = []
+        if device and context.scenario_id and can(turn.principal, Permission.RUN_DIAGNOSTICS):
+            actions.append(act("targeted_check", f"Check {device} OSPF and BGP sessions",
+                               {"tool": "analyze_routing_adjacency", "arguments": {"device_id": device}}, tools=True))
+        return Outcome(template=template, facts=self.facts(turn, "unsupported_protocol", protocol=name), actions=actions,
+                       use_model=False)
+
+    def unknown_device_reply(self, turn: Turn) -> Outcome:
+        names = turn.intent.unknown_devices
+        # Suggestions come only from a site the user identified: the device id's own site code, or one site named in the message.
+        prefix = names[0].split("-")[0]
+        named = [site for site in turn.intent.entities.site_ids if site in self.index.site_names]
+        site = prefix if prefix in self.index.site_names else named[0] if len(named) == 1 else None
+        template = f"I don't have a device called {join(names)} in the inventory, so I haven't checked anything."
+        actions: list[SuggestedAction] = []
+        close: list[str] = []
+        if site:
+            here = sorted(device for device in self.index.devices if self.index.device_site(device) == site)
+            close = difflib.get_close_matches(names[0], here, n=2, cutoff=0.75)
+            if close:
+                template += f" Did you mean {' or '.join(close)}?"
+                text = turn.user.content
+                # The suggestion repeats the user's own request with the device swapped in; they still choose to send it.
+                actions = [reply(re.sub(re.escape(names[0]), match, text, count=1, flags=re.IGNORECASE)) for match in close
+                           if re.search(re.escape(names[0]), text, re.IGNORECASE)]
+            else:
+                template += f" The devices at {self.index.site_names[site]} are {join(here)}."
+        else:
+            sites = join(f"{name} ({code})" for code, name in sorted(self.index.site_names.items()))
+            template += f" {prefix} isn't one of the sites, so I can't tell which devices you mean. The sites are {sites}."
+        return Outcome(template=template, facts=self.facts(turn, "unknown_device", unknown_devices=names, suggestions=close),
+                       actions=actions, use_model=False)
+
+    def checks_by_site(self, turn: Turn) -> dict[str, dict[str, tuple[str, str]]]:
+        """The latest read-only check of each kind run in this conversation, per site: {site: {tool: (target, summary)}}."""
+        found: dict[str, dict[str, tuple[str, str]]] = {}
+        for investigation in turn.state.investigations.values():
+            for step in investigation.steps:
+                if step.status != "executed" or not step.summary or step.tool not in TOOL_LABEL:
+                    continue
+                arguments = step.arguments
+                target = arguments.get("device_id") or arguments.get("source") or arguments.get("site_id")
+                site = arguments.get("site_id") or self.index.device_site(str(target)) if target else None
+                if site in self.index.site_names:
+                    found.setdefault(site, {})[step.tool] = (str(target), step.summary)
+        return found
+
+    def compare_sites_reply(self, turn: Turn) -> Outcome:
+        pair = turn.intent.compare_sites
+        if len(pair) < 2:
+            options = [self.index.site_names[site] for site in sorted(self.index.site_names)]
+            question = "Which two sites should I compare? For example, \"compare Singapore and Bengaluru\"."
+            clarification = Clarification(question=question, missing=["sites"], options=options)
+            return Outcome(template=question, facts=self.facts(turn, "clarification_needed", clarification=clarification.model_dump()),
+                           clarification=clarification, use_model=False)
+        checked = self.checks_by_site(turn)
+        names = {site: self.index.site_names[site] for site in pair}
+        lines = []
+        for site in pair:
+            items = checked.get(site, {})
+            lines.append(f"- {names[site]}: " + ("; ".join(f"{TOOL_LABEL[tool]} on {target}: {summary}"
+                                                          for tool, (target, summary) in items.items()) if items else "nothing checked yet"))
+        # Offer the checks that would make the two comparable: what ran at one site but not the other, or path health at both.
+        tools = list(dict.fromkeys(tool for site in pair for tool in checked.get(site, {})))
+        wanted = [(site, tool) for tool in tools for site in pair if tool not in checked.get(site, {})] or (
+            [] if any(checked.get(site) for site in pair) else [(site, "analyze_path_health") for site in pair])
+        calls: list[PlannedCall] = []
+        for site, tool in wanted:
+            topic = TOOL_TOPIC.get(tool)
+            if topic is None:
+                continue
+            services = list(turn.state.context.services) or ["application"]  # a path needs a destination: the affected service
+            planned, _, _ = Planner(self.index).plan("", [topic], Entities(site_ids=[site], services=services),
+                                                     ConversationContext(scenario_id=turn.state.context.scenario_id, site_ids=[site]))
+            calls += planned[:1]
+        calls = calls[:MAX_BROAD_CALLS]
+        if not any(checked.get(site) for site in pair):
+            lead = f"I haven't checked {names[pair[0]]} or {names[pair[1]]} yet, so I can't compare them from evidence."
+        else:
+            lead = "Here is what I've checked at each site:\n" + "\n".join(lines)
+        actions: list[SuggestedAction] = []
+        if calls and self.can_diagnose(turn):
+            turn.state.context.pending_action = PendingAction(kind="plan", calls=calls, proposed_at=now())
+            label = f"Run {len(calls)} read-only check{'s' if len(calls) != 1 else ''}"
+            def subject(call: PlannedCall) -> str:
+                site = call.arguments.get("site_id")
+                return str(call.arguments.get("device_id") or call.arguments.get("source") or self.index.site_names.get(site, site))
+            runs = [f"{TOOL_LABEL[c.tool].lower()} for {subject(c)}" for c in calls]
+            offer = f"I can run {join(runs)} so the two can be compared. It's read-only. Go ahead?"
+            actions = [act("run_plan", label, {"calls": [{"tool": c.tool, "arguments": c.arguments} for c in calls]}, tools=True),
+                       reply("No thanks")]
+            lead += ("\n" if "\n" in lead else " ") + offer
+        return Outcome(template=lead, facts=self.facts(turn, "site_comparison", sites=pair), actions=actions, use_model=False)
+
     async def on_targeted_diagnostic(self, turn: Turn) -> Outcome:
+        intent = turn.intent
+        if intent.unsupported_protocol:
+            return self.unsupported_protocol_reply(turn)
+        if intent.unknown_devices and not intent.planned_calls and not intent.missing:
+            return self.unknown_device_reply(turn)
+        if intent.compare:
+            return self.compare_sites_reply(turn)
         denied = self.deny_tools(turn)
         if denied is not None:
             return denied
-        intent = turn.intent
         if intent.broad and intent.source not in ("pending_action", "quick_action") and not intent.planned_calls:
             return self.propose_broad(turn)
         calls = [c for c in intent.planned_calls if c.tool in REGISTRY][:4]
@@ -1917,14 +2060,21 @@ class ConversationService:
                                     "\"check SIN-RTR-01 routing\".", facts=self.facts(turn, "unclear_check"))
         context = turn.state.context
         context.last_topics = list(dict.fromkeys(intent.topics or [TOOL_TOPIC[c.tool] for c in calls if c.tool in TOOL_TOPIC]))
+        # Asked about BGP or OSPF only: the adjacency result is reported for that protocol. An earlier result is reused only when
+        # its sessions were kept; otherwise the check is read again rather than repeating a summary of every protocol.
+        focus = {match.lower() for match in ROUTING_PROTOCOL.findall(turn.user.content)}
+        state = turn.state
         reused = {}
         if not intent.rerun:
             for call in calls:
                 found = self.previous_step(turn, call)
+                if found is not None and focus and call.tool == "analyze_routing_adjacency" \
+                        and f"{found[0].investigation_id}:{found[1].call_id}" not in state.sessions:
+                    continue
                 if found is not None:
                     reused[id(call)] = found
         fresh = [call for call in calls if id(call) not in reused]
-        context = turn.state.context
+        context = state.context
         devices = [c.arguments.get("device_id") for c in calls if c.arguments.get("device_id") in self.index.devices]
         if devices:
             context.focus_device_id = devices[0]
@@ -1942,6 +2092,14 @@ class ConversationService:
                 records.append(await asyncio.to_thread(executor.execute, call.tool, call.arguments))
             investigation.budget_used = executor.requests
             investigation.evidence = build_catalog(executor.records)
+            for record in records:
+                if record.tool == "analyze_routing_adjacency" and record.succeeded:
+                    state.sessions[f"{investigation.investigation_id}:{record.call_id}"] = {
+                        "device_id": record.result.data.get("device_id"),
+                        "adjacencies": [{key: a.get(key) for key in ("protocol", "peer_device_id", "status")}
+                                        for a in record.result.data.get("adjacencies", [])]}
+            while len(state.sessions) > MAX_SESSION_RECORDS:
+                state.sessions.pop(next(iter(state.sessions)))
             failed = any(not r.succeeded for r in records)
             self.emit(turn, "evidence.correlated", {
                 "investigation_id": investigation.investigation_id,
@@ -1959,24 +2117,35 @@ class ConversationService:
                 previous, step = reused[id(call)]
                 items = [i for i in previous.evidence if i.evidence_id in step.evidence_ids]
                 source_id, ok = previous.investigation_id, True
-                summaries[id(call)] = step.summary or "completed"
+                kept = state.sessions.get(f"{previous.investigation_id}:{step.call_id}")
+                earlier = (adjacency_for(kept, focus) if focus and kept and call.tool == "analyze_routing_adjacency"
+                           else step.summary or "completed")
+                summaries[id(call)] = earlier
                 lines.append(f"**{TOOL_LABEL[call.tool]} for {target}**: I already ran this in {previous.investigation_id} "
-                             f"({step.call_id}), so I'm reusing that result: {step.summary}.")
-                short.append(f"{TOOL_LABEL[call.tool]} for {target} (from the earlier check): {step.summary}.")
+                             f"({step.call_id}), so I'm reusing that result: {earlier}.")
+                short.append(f"{TOOL_LABEL[call.tool]} for {target} (from the earlier check): {earlier}.")
             else:
                 record = next(r for r, c in zip(records, fresh) if c is call)
                 items = [i for i in investigation.evidence if i.call_id == record.call_id]
                 source_id, ok = investigation.investigation_id, record.succeeded
-                summaries[id(call)] = digest(record)
+                summaries[id(call)] = (redact(adjacency_for(record.result.data, focus))[:420]
+                                       if focus and call.tool == "analyze_routing_adjacency" and record.succeeded else digest(record))
                 lines.append(f"**{TOOL_LABEL[call.tool]} for {target}** ({record.call_id}): {summaries[id(call)]}.")
             evidence_items += [(i, source_id) for i in items]
             findings = [i for i in items if i.evidence_type != EvidenceType.RECORD]
             if id(call) not in reused:
-                cited = f" ({findings[0].evidence_id})" if findings else ""
+                about = [i for i in findings if focus and call.tool == "analyze_routing_adjacency"
+                         and re.match(rf"(?:{'|'.join(sorted(focus))})\b", i.summary, re.IGNORECASE)]
+                lead = (about or findings)[:1]
+                cited = f" ({lead[0].evidence_id})" if lead else ""
                 short.append(f"{TOOL_LABEL[call.tool]} for {target}: {summaries[id(call)]}{cited}.")
             lines += [bullet(i) for i in findings[:4]]
             if not findings and ok:
                 lines.append("- No fault findings in this result.")
+        if intent.unknown_devices:
+            skipped = f"I don't have a device called {join(intent.unknown_devices)} in the inventory, so I skipped it."
+            lines.append(skipped)
+            short.append(skipped)
         if intent.missing:
             question = self.targeted_clarification(turn, intent.missing).template
             lines.append(f"I skipped part of the request because I need more detail: {question}")
@@ -1986,7 +2155,7 @@ class ConversationService:
         facts = self.facts(turn, "targeted_check", tools_ran_this_turn=bool(fresh), checks=[
             {"tool": c.tool, "label": TOOL_LABEL.get(c.tool), "arguments": c.arguments,
              "reused_from": reused[id(c)][0].investigation_id if id(c) in reused else None, "summary": summaries[id(c)]}
-            for c in calls], evidence=[evidence_fact(i) for i, _ in chosen])
+            for c in calls], evidence=[evidence_fact(i) for i, _ in chosen], unknown_devices=intent.unknown_devices)
         facts["evidence_ids"] = sorted(set(facts["evidence_ids"]) | {i.evidence_id for i, _ in chosen})
         actions = []
         if chosen:
@@ -2723,7 +2892,7 @@ class ConversationService:
                 change = next((c.detail for c in lead.correlations if c.kind == "config_change"), None)
                 core = f"It follows a {change[0].lower() + change[1:]}" if change else None
             if core:
-                return f"**{lead.title}**{tag(lead)}, but that's an effect rather than the cause. {core.split(': ')[0]}."
+                return f"**{lead.title}**{tag(lead)}, but that's an effect rather than the cause. {split_cause(core)[0]}."
             return f"**{lead.title}** (confirmed){tag(lead)}. Want the details?"
         suspicious = [f for f in report.findings if f.status == "suspicious_indicator"]
         if suspicious:

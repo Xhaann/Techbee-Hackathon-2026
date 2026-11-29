@@ -87,6 +87,10 @@ class IntentResult(ConversationModel):
     protocols: list[str] = Field(default_factory=list)
     scan_refused: bool = False
     broad: bool = False  # "check every log": proposed as a bounded plan, never run as asked
+    unsupported_protocol: str | None = None  # a protocol with no telemetry here (EIGRP, HSRP): answered, never swapped for another check
+    unknown_devices: list[str] = Field(default_factory=list)  # device-like names that aren't in the inventory
+    compare: bool = False  # "what's different between the two sites?": compared from what was checked, never a runbook
+    compare_sites: list[str] = Field(default_factory=list)  # the two sites, or empty when it is not clear which two
 
 
 class PendingAction(ConversationModel):

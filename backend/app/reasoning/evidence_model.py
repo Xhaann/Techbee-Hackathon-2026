@@ -4,10 +4,15 @@ The numbers are log-likelihood ratios (natural log) for "this evidence would app
 against "if it were elsewhere". They are hand-set from how each finding is produced by the tools, then checked against
 the benchmark scenarios (verification/reasoning). They are a model of the synthetic network, not universal constants.
 """
+import ipaddress
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
+from functools import lru_cache
 
 from app.engine.schema import EvidenceItem, EvidenceType, FaultDomain
+from app.network.models import DeviceRole
+from app.network.repository import load_topology
 
 D = FaultDomain
 DOMAINS = [d for d in FaultDomain if d != FaultDomain.UNKNOWN] + [FaultDomain.UNKNOWN]
@@ -141,8 +146,43 @@ DEFAULT_DENY = re.compile(r"\bDENY-ALL\b|default deny|implicit deny", re.I)
 
 EXTERNAL_ONLY = "names outside our DNS zones only"  # the DNS tool's mark on failures that concern internet names only
 
+# A route change names its prefixes and the router they now point at: "(10.20.10.96/28 via NYC-RTR-01; ...)".
+ROUTE_CHANGE_CODES = ("ROUTES_ADDED", "NEXT_HOP_CHANGED")
+ROUTE_VIA = re.compile(r"(\d{1,3}(?:\.\d{1,3}){3}/\d{1,2}(?:, \d{1,3}(?:\.\d{1,3}){3}/\d{1,2})*) via ([A-Z0-9][A-Z0-9-]*)")
+
+
+@lru_cache(maxsize=1)
+def address_plan() -> tuple[tuple[tuple[ipaddress.IPv4Network, str], ...], dict[str, str]]:
+    """Each site's own subnets, and the WAN edge router of each site."""
+    topology = load_topology()
+    return (tuple((vlan.subnet, vlan.site_id) for vlan in topology.vlans),
+            {device.device_id: device.site_id for device in topology.devices if device.role == DeviceRole.WAN_EDGE})
+
+
+def misdirected(item: EvidenceItem) -> list[tuple[str, str, str, str]]:
+    """(prefix, the site it belongs to, router, that router's site) for each route a router gained for some of one site's
+    addresses that points at another site's WAN edge router. Traffic for those hosts, including the replies to anything they
+    send, goes to the wrong site, so only they fail. Routes back to the site's own router, and transit through the core or
+    the data centre, are how routing should look and count for nothing."""
+    if item.code not in ROUTE_CHANGE_CODES:
+        return []
+    subnets, edges = address_plan()
+    found = []
+    for prefixes, router in ROUTE_VIA.findall(item.summary):
+        toward = edges.get(router)
+        if toward is None:
+            continue
+        for text in prefixes.split(", "):
+            prefix = ipaddress.ip_network(text, strict=False)
+            home = next((site for subnet, site in subnets if prefix.subnet_of(subnet)), None)
+            if home is not None and home != toward:
+                found.append((text, home, router, toward))
+    return found
+
 
 def likelihood(item: EvidenceItem) -> dict[FaultDomain, float]:
+    if misdirected(item):
+        return {D.ROUTING: 2.5}
     weights = base_likelihood(item)
     if item.code in ("DNS_SERVFAIL", "DNS_TIMEOUTS") and EXTERNAL_ONLY in item.summary:
         # Our own names resolve; only internet names fail. That is weak evidence against DNS itself and points at the way out.
@@ -208,10 +248,14 @@ class Mechanism:
     cause: re.Pattern[str]
     effect: re.Pattern[str]
     explanation: str
+    when: Callable[[EvidenceItem], bool] | None = None  # a further test on the cause item, for codes that are only sometimes a cause
+
+    def causes(self, item: EvidenceItem) -> bool:
+        return bool(self.cause.match(item.code)) and (self.when is None or self.when(item))
 
 
-def mechanism(name: str, cause: str, effect: str, explanation: str) -> Mechanism:
-    return Mechanism(name, re.compile(cause), re.compile(effect), explanation)
+def mechanism(name: str, cause: str, effect: str, explanation: str, when: Callable[[EvidenceItem], bool] | None = None) -> Mechanism:
+    return Mechanism(name, re.compile(cause), re.compile(effect), explanation, when)
 
 
 SYMPTOMS = (r"^(?:NO_ROUTE\w*|PACKET_NO_ROUTE|PATH_UNREACHABLE|DNS_TIMEOUTS|DNS_UNREACHABLE\w*|DHCP_TRANSACTIONS_STOPPED|"
@@ -263,6 +307,11 @@ MECHANISMS = [
     mechanism("route_leak", r"^(?:BGP_ROUTE_LEAK|BGP_ORIGIN_HIJACK_SUSPECTED)$",
               r"^(?:MCAST_RPF_FAILURE|TCP_HANDSHAKE_FAILURES|TCP_RETRANSMISSION_HIGH|PATH_UNREACHABLE|NO_ROUTE\w*|SERVICE_PATH_CRITICAL)$",
               "a more-specific route pulls the traffic (and the multicast RPF check) towards the router that leaked it"),
+    mechanism("misdirected_route", r"^(?:ROUTES_ADDED|NEXT_HOP_CHANGED)$",
+              r"^(?:DNS_TIMEOUTS|TCP_HANDSHAKE_FAILURES|TCP_RETRANSMISSION_HIGH|PATH_UNREACHABLE|NO_ROUTE\w*|SERVICE_PATH_CRITICAL|"
+              r"MCAST_RPF_FAILURE)$",
+              "a route for some of a site's addresses now points at another site, so traffic to those hosts (and the replies to "
+              "them) goes there and they time out while their neighbours work", when=lambda item: bool(misdirected(item))),
     mechanism("ospf_identity", r"^OSPF_DUPLICATE_ROUTER_ID$",
               r"^(?:OSPF_LSA_CHURN|OSPF_LSDB_MISMATCH|OSPF_MAXAGE_LSA|OSPF_ROUTER_LSA_MISSING|TCP_RETRANSMISSION_HIGH)$",
               "two routers with one router ID keep overwriting each other's LSA, so the database and the routes never settle"),

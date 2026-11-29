@@ -171,9 +171,10 @@ export function ProtocolsView() {
           {catalog.isError ? <ErrorNote message={describeError(catalog.error)} onRetry={() => catalog.refetch()} /> : null}
           <div className="rounded-[10px] bg-panel px-4 py-4 shadow-[0_0_0_1px_var(--line)]">
             <div className="flex flex-wrap items-end gap-3">
-              <label className="block">
+              <label className="block w-full sm:w-auto">
                 <span className="mb-1 block text-[12px] text-ink-3">Telemetry</span>
-                <SelectBox ariaLabel="Telemetry dataset or incident" className="w-[380px]" value={source} onValueChange={setSource} options={scenarioOptions} />
+                {/* Full width on a phone: a fixed 380px is wider than the panel there and made the page scroll sideways. */}
+                <SelectBox ariaLabel="Telemetry dataset or incident" className="w-full sm:w-[380px]" value={source} onValueChange={setSource} options={scenarioOptions} />
               </label>
               <label className="block">
                 <span className="mb-1 block text-[12px] text-ink-3">Scope</span>

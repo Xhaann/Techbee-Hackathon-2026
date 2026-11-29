@@ -10,7 +10,6 @@ last one. Another owner's conversation is reported exactly like a missing one, o
 import asyncio
 import hashlib
 import json
-import logging
 import os
 import re
 import secrets
@@ -33,8 +32,9 @@ from app.conversation.models import (
 )
 from app.core.exceptions import AppError
 from app.engine.schema import Diagnosis
+from app.security.secrets import redacting_logger
 
-logger = logging.getLogger(__name__)
+logger = redacting_logger(__name__)
 CONVERSATION_ID = re.compile(r"^CNV-[0-9a-f]{16}$")
 MAX_FILE_BYTES = 8_000_000
 
@@ -77,6 +77,9 @@ class ConversationState:
     investigations: dict[str, Investigation] = field(default_factory=dict)
     diagnoses: dict[str, Diagnosis] = field(default_factory=dict)
     fingerprints: dict[str, str] = field(default_factory=dict)
+    # Per routing-adjacency check ("INV-..:C1"): device and each session's protocol, peer and state, so a repeated "check BGP"
+    # is answered for that protocol from the earlier result rather than run again. Server-side only.
+    sessions: dict[str, dict[str, Any]] = field(default_factory=dict)
     events: deque[ConversationEvent] = field(default_factory=lambda: deque(maxlen=MAX_EVENTS))
     seq: int = 0
     evidence_seq: int = 0
@@ -113,7 +116,8 @@ class ConversationState:
                 "context": self.context.model_dump(mode="json"), "messages": [m.model_dump(mode="json") for m in self.messages],
                 "investigations": {k: v.model_dump(mode="json") for k, v in self.investigations.items()},
                 "diagnoses": {k: v.model_dump(mode="json") for k, v in self.diagnoses.items()},
-                "fingerprints": dict(self.fingerprints), "seq": self.seq, "evidence_seq": self.evidence_seq}
+                "fingerprints": dict(self.fingerprints), "sessions": dict(self.sessions), "seq": self.seq,
+                "evidence_seq": self.evidence_seq}
 
     @classmethod
     def restore(cls, data: dict[str, Any]) -> "ConversationState":
@@ -123,7 +127,7 @@ class ConversationState:
                    messages=[Message.model_validate(m) for m in data["messages"]],
                    investigations={k: Investigation.model_validate(v) for k, v in data["investigations"].items()},
                    diagnoses={k: Diagnosis.model_validate(v) for k, v in data["diagnoses"].items()},
-                   fingerprints=dict(data.get("fingerprints", {})), seq=int(data.get("seq", 0)),
+                   fingerprints=dict(data.get("fingerprints", {})), sessions=dict(data.get("sessions", {})), seq=int(data.get("seq", 0)),
                    evidence_seq=int(data.get("evidence_seq", 0)))
 
     def view(self, model_available: bool) -> ConversationView:

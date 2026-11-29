@@ -35,6 +35,7 @@ from app.engine.schema import (
 from app.engine.validation import ValidatedDraft, check_diagnosis, validate_draft
 from app.network.models import NetworkTopology
 from app.network.repository import load_topology, scenario_exists
+from app.security.secrets import contains_secret, redact
 
 MAX_MODEL_TURNS = 12
 MAX_DOCUMENTS = 3
@@ -136,6 +137,9 @@ class DiagnosisEngine:
     def diagnose_with_records(self, request: DiagnosisRequest) -> tuple[Diagnosis, list[ToolCallRecord]]:
         if not scenario_exists(request.scenario_id):
             raise DiagnosisRequestError(f"Unknown scenario '{request.scenario_id}'")
+        # The report is echoed in the diagnosis and may reach a model: a pasted credential never goes further than here.
+        if contains_secret(request.description):
+            request = request.model_copy(update={"description": redact(request.description)})
         topology = load_topology()
         context = resolve_context(request, topology)
         executor = ToolExecutor(request.scenario_id, max_calls=self.max_tool_calls)

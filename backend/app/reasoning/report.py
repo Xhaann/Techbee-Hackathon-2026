@@ -16,12 +16,12 @@ from app.reasoning.inference import (
     percent,
     posterior,
     same_answer,
+    supports_fault,
     uncertainty,
 )
 from app.reasoning.specialists import AGENTS, PlannedCheck, Scope, priority, review_all
 
 LEVELS = ["low", "medium", "high"]
-MIN_FAULT_WEIGHT = 1.5
 SUSPICIOUS_PREFIX = "[Suspicious (not confirmed)]"  # how the protocol tool marks suspicious indicators (app/diagnostics/protocols.py)
 RELATED_WINDOW = timedelta(hours=6)
 
@@ -217,8 +217,7 @@ def analyze(evidence: list[EvidenceItem], scope: Scope, onset: datetime | None, 
     ranked = result.ranked()
     doubt = uncertainty(result)
     leading, lead_p = ranked[0]
-    strength = {d: sum(delta for _, delta in result.contributions.get(d, []) if delta > 0) for d in FaultDomain}
-    fault_supported = max(strength.values()) >= MIN_FAULT_WEIGHT and lead_p >= 0.35 and leading != FaultDomain.UNKNOWN
+    fault_supported = supports_fault(result)
     concluded = FaultDomain(conclusion["fault_domain"]) if conclusion and conclusion.get("fault_domain") not in (None, "unknown") else None
     found = contradictions(evidence, concluded or (leading if fault_supported else None), (conclusion or {}).get("device_ids", []),
                            list(scope.site_ids), list(scope.site_ids))

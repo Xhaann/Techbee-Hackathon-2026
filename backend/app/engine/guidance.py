@@ -4,6 +4,13 @@ from app.engine.correlation import Candidate, Correlation
 from app.engine.schema import Confidence, Escalation, Explanation, FaultDomain, NextCheck
 from app.network.models import DeviceType, IncidentPriority, NetworkTopology, RoutingProtocol
 
+# How a fault domain reads in a sentence ("Probable WAN/ISP fault"), instead of its enum value ("wan_isp").
+DOMAIN_TEXT = {
+    FaultDomain.WAN_ISP: "WAN/ISP", FaultDomain.ROUTING: "routing", FaultDomain.SWITCHING: "switching",
+    FaultDomain.FIREWALL: "firewall", FaultDomain.VLAN_AUTHENTICATION: "VLAN/authentication", FaultDomain.DHCP: "DHCP",
+    FaultDomain.DNS: "DNS", FaultDomain.NETWORK_DEVICE_FAILURE: "network device", FaultDomain.INTERFACE_LINK: "interface/link",
+    FaultDomain.SHARED_INFRASTRUCTURE: "shared infrastructure", FaultDomain.UNKNOWN: "unknown",
+}
 TEAMS = {
     FaultDomain.WAN_ISP: "WAN Operations / carrier liaison",
     FaultDomain.ROUTING: "Network Engineering - Routing",
@@ -188,7 +195,7 @@ class Guidance:
     def escalation(self, correlation: Correlation, severity: IncidentPriority | None, unknowns: list[str]) -> Escalation:
         top = correlation.top
         domain = top.domain if top else FaultDomain.UNKNOWN
-        reason = (f"Probable {domain.value} fault: {top.root_cause}" if top
+        reason = (f"Probable {DOMAIN_TEXT[domain]} fault: {top.root_cause}" if top
                   else "No fault domain could be established from the available evidence")
         return Escalation(
             team=TEAMS[domain], priority=severity or DEFAULT_PRIORITY.get(domain, IncidentPriority.P3), reason=reason,
@@ -200,7 +207,7 @@ class Guidance:
         top = correlation.top
         level = correlation.confidence.value.replace("_", " ")
         if top:
-            summary = f"Probable {top.domain.value.replace('_', ' ')} fault: {top.root_cause}. Confidence: {level}."
+            summary = f"Probable {DOMAIN_TEXT[top.domain]} fault: {top.root_cause}. Confidence: {level}."
             facts = [item.summary for item in top.support if item.evidence_type.value != "inferred_finding"][:8]
             hypotheses = [f"Primary: {top.root_cause}"] + [
                 f"Alternative ({c.domain.value}): {c.root_cause}" for c in correlation.alternatives[:4]

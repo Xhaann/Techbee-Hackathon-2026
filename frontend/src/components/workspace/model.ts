@@ -192,9 +192,9 @@ export function nextStep(incident: Incident, diagnosis: Diagnosis | undefined, s
     return {
       key: "confirm",
       title: "Confirm the fault domain",
-      detail: domain
+      detail: domain && domain !== "unknown"
         ? `The diagnosis points to ${domainName(domain)}. Only a person can record it as the classification.`
-        : "Record what you believe the fault domain is.",
+        : "The diagnosis didn't identify a fault domain. Record what you believe it is once you know.",
       cta: "Review and confirm",
     };
   }
@@ -225,7 +225,7 @@ export function nextStep(incident: Incident, diagnosis: Diagnosis | undefined, s
 }
 
 function domainName(domain: FaultDomain) {
-  return domain === "unknown" ? "an unknown domain" : inSentence(FAULT_LABEL[domain]);
+  return inSentence(FAULT_LABEL[domain]);
 }
 
 // ---------- Path model ----------

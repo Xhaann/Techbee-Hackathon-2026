@@ -6,6 +6,8 @@ from functools import lru_cache
 
 from app.agent.session import SERVICE_TERMS, SYMPTOM_TERMS, TIMEFRAME_TERMS
 from app.conversation.models import Entities, Scope
+from app.engine.planner import (NEGATED_BEFORE, QUALIFIED, SAME_CLAUSE, affected_by_mentions, corrects, mentions_service,
+                                ruled_out_services)
 from app.network.aliases import SITE_ALIASES, UPPERCASE_ONLY_ALIASES
 from app.network.models import DeviceRole, LinkType, NetworkTopology
 from app.network.repository import load_topology
@@ -17,6 +19,9 @@ INTERFACE_PREFIX = {"gigabitethernet": "Gi", "gi": "Gi", "tengigabitethernet": "
                     "fa": "Fa", "ethernet": "Eth", "eth": "Eth", "et": "Eth", "ge-": "ge-", "xe-": "xe-"}
 WAN_INTERFACE = re.compile(r"\b(wan (?:interface|link|port|circuit|uplink)|uplink|wan side|carrier (?:link|circuit))\b", re.IGNORECASE)
 EVIDENCE_PATTERN = re.compile(r"(?:\bevidence\s+(?:item\s+)?#?\s*[eE]?(\d{1,4})\b|\b[E](\d{1,4})\b)")
+# Shaped like an inventory device id (SITE-ROLE-NN). An unknown one ("NYC-SW-07") is named back to the user and must never
+# be read as its site ("NYC") and role ("SW"), which would quietly pick a different, real device.
+DEVICE_SHAPE = re.compile(r"\b[A-Za-z][A-Za-z0-9]{1,4}-(?:[A-Za-z]{2,5}-){1,2}\d{2}\b")
 IPV4 = re.compile(r"\b(\d{1,3}(?:\.\d{1,3}){3}(?:/\d{1,2})?)\b")
 SCOPES: list[tuple[Scope, re.Pattern[str]]] = [
     ("single", re.compile(r"\b(one user|a single user|single user|only me|just me|just one (?:user|person)|one person|only one (?:user|person)"
@@ -28,9 +33,10 @@ SCOPES: list[tuple[Scope, re.Pattern[str]]] = [
                             r"|lost all|(?:both|all) (?:offices|sites|branches|locations)|(?:completely|totally|fully) (?:offline|down))\b",
                             re.IGNORECASE)),
 ]
-UNAFFECTED_AFTER = re.compile(r"^[^.;,!?]{0,40}?\b(?:is|are|seems?|looks?|remains?|stays?)?\s*(?:fine|ok|okay|unaffected|not affected|"
-                              r"working(?: normally| fine)?|works(?: normally| fine)?|good|healthy|normal|up)\b", re.IGNORECASE)
-UNAFFECTED_BEFORE = re.compile(r"\b(?:except(?: for)?|apart from|other than|but not|not including|excluding)\s+(?:the\s+)?$", re.IGNORECASE)
+UNAFFECTED_AFTER = re.compile(rf"^{SAME_CLAUSE}{{0,40}}?\b(?:is|are|seems?|looks?|remains?|stays?)?\s*(?:fine|ok|okay|unaffected|"
+                              r"not affected|working(?: normally| fine)?|works(?: normally| fine)?|good|healthy|normal|up)\b",
+                              re.IGNORECASE)
+UNAFFECTED_BEFORE = NEGATED_BEFORE
 ROLE_WORDS: list[tuple[DeviceRole, re.Pattern[str]]] = [
     (DeviceRole.WAN_EDGE, re.compile(r"\b(routers?|rtr|wan edges?|edge routers?|gateways?)\b", re.IGNORECASE)),
     (DeviceRole.ACCESS_SWITCH, re.compile(r"\b(switch(?:es)?|access switch(?:es)?|sw)\b", re.IGNORECASE)),
@@ -127,25 +133,30 @@ def site_spans(text: str, index: TopologyIndex) -> list[tuple[int, int, str]]:
     return sorted(spans)
 
 
-def site_mentions(text: str, index: TopologyIndex) -> list[str]:
-    """Sites the text names as affected, in order. A site described as fine or excluded ("Bengaluru is fine",
-    "everyone except Singapore") is left out; see unaffected_sites."""
-    affected: list[str] = []
+def site_states(text: str, index: TopologyIndex) -> dict[str, bool]:
+    """Each named site, in order of first mention, and whether the text leaves it affected. A later plain statement corrects an
+    earlier complaint ("NYC and Singapore are down; NYC is fine"); a qualified "fine" ("up but failing") is not fine."""
+    spans: dict[tuple[int, str], int] = {}
     for start, end, site_id in site_spans(text, index):
+        spans[(start, site_id)] = max(spans.get((start, site_id), 0), end)
+    mentions: dict[str, list[tuple[bool, bool]]] = {}
+    for (start, site_id), end in sorted(spans.items()):
         fine = UNAFFECTED_AFTER.match(text[end:])
         rest = text[end + fine.end():] if fine else ""
         asked = fine is not None and re.match(r"^(?:(?!\b(?:but|and|while|whereas)\b)[^.;!?])*\?", rest, re.IGNORECASE) is not None
-        if (fine and not asked) or UNAFFECTED_BEFORE.search(text[:start]):
-            continue
-        if site_id not in affected:
-            affected.append(site_id)
-    return affected
+        unaffected = bool(fine and not asked and not QUALIFIED.match(rest)) or bool(UNAFFECTED_BEFORE.search(text[:start]))
+        mentions.setdefault(site_id, []).append((not unaffected, unaffected and corrects(text, start, end)))
+    return {site_id: bool(affected_by_mentions(items)) for site_id, items in mentions.items()}
+
+
+def site_mentions(text: str, index: TopologyIndex) -> list[str]:
+    """Sites the text leaves affected, in order. A site described as fine or excluded ("Bengaluru is fine", "everyone except
+    Singapore") is left out; see unaffected_sites."""
+    return [site_id for site_id, affected in site_states(text, index).items() if affected]
 
 
 def unaffected_sites(text: str, index: TopologyIndex) -> list[str]:
-    named = list(dict.fromkeys(site_id for _, _, site_id in site_spans(text, index)))
-    affected = set(site_mentions(text, index))
-    return [site_id for site_id in named if site_id not in affected]
+    return [site_id for site_id, affected in site_states(text, index).items() if not affected]
 
 
 def alias_devices(text: str, sites: list[str], index: TopologyIndex) -> list[str]:
@@ -197,18 +208,24 @@ def scope_in(text: str) -> Scope | None:
 def extract(text: str, index: TopologyIndex | None = None) -> Entities:
     index = index or topology_index()
     devices = [device for _, device in ordered_devices(text, index)]
-    sites = site_mentions(text, index)
-    devices += [device for device in alias_devices(text, sites, index) if device not in devices]
+    named = DEVICE_SHAPE.sub(lambda m: m.group(0) if m.group(0).upper() in index.devices else " ", text)
+    sites = site_mentions(named, index)
+    devices += [device for device in alias_devices(named, sites, index) if device not in devices]
     for device in devices:
         site = index.device_site(device)
         if site and site not in sites:
             sites.append(site)
-    services = [service.value for service, pattern in SERVICE_TERMS.items() if pattern.search(text)]
+    services = [service.value for service, pattern in SERVICE_TERMS.items() if mentions_service(pattern, text)]
     symptoms = list(dict.fromkeys(match.group(0).lower() for match in SYMPTOM_TERMS.finditer(text)))[:10]
     timeframe = next((match.group(0) for match in TIMEFRAME_TERMS.finditer(text)), None)
     return Entities(site_ids=sites[:5], device_ids=devices[:10], interfaces=interfaces_in(text)[:5], services=services,
                     symptoms=symptoms, scope=scope_in(text), timeframe=timeframe, evidence_ids=evidence_ids_in(text),
-                    ip_addresses=ip_addresses_in(text), unaffected_site_ids=[s for s in unaffected_sites(text, index) if s not in sites])
+                    ip_addresses=ip_addresses_in(text), unaffected_site_ids=[s for s in unaffected_sites(named, index) if s not in sites])
+
+
+def services_ruled_out(text: str) -> list[str]:
+    """Services the text names only to rule them out ("it's not DNS", "the internet is fine")."""
+    return [service.value for service in ruled_out_services(text, SERVICE_TERMS)]
 
 
 def wan_interface_requested(text: str) -> bool:

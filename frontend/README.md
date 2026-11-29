@@ -47,6 +47,21 @@ port 3000 or add your origin there.
 | `npm run typecheck` | TypeScript, no emit |
 | `npm run lint` | ESLint |
 | `npm run gen:api` | Regenerates `src/lib/api/schema.ts` from the running backend's `/openapi.json` |
+| `npm run test:e2e` | Browser regression tests (Playwright); see below |
+
+### Browser tests
+
+`npm run test:e2e` builds this app into `.next-e2e` (the development build in `.next` is left alone), starts an isolated API
+server and drives Chromium against both. The server runs from a temporary directory with temporary accounts, incident and
+conversation stores, the AI provider disabled and no `.env` file, and it deletes everything when it stops; `backend/var` is
+never touched. It seeds the ten demo incidents, which the tests rely on.
+
+Requirements: the backend's Python environment (`backend/.venv`, or set `E2E_PYTHON`) and Playwright's Chromium
+(`npx playwright install chromium`; add `--with-deps` on a fresh Linux runner). Ports default to 8100 (API) and 3100 (app);
+set `E2E_API_PORT` and `E2E_WEB_PORT` to change them. Failures keep a trace and a screenshot under `test-results/`.
+
+`.github/workflows/ci.yml` runs these tests, the backend tests and benchmark, and the frontend typecheck, lint and build on
+every push to `main` and every pull request, with the AI provider disabled and no secrets.
 
 ## Screens and the API behind them
 

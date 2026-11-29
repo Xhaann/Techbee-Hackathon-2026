@@ -4,7 +4,6 @@ It only produces samples for scenarios with an active subscriber or a recent req
 idle server does no work. Values are labelled `simulator` everywhere they surface.
 """
 import asyncio
-import logging
 import math
 import time
 from datetime import datetime, timezone
@@ -22,8 +21,9 @@ from app.observability.simulation import (
     profile_for,
     seeded,
 )
+from app.security.secrets import redacting_logger
 
-log = logging.getLogger(__name__)
+log = redacting_logger(__name__)
 ACTIVE_SECONDS = 600
 
 

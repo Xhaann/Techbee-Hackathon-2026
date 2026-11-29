@@ -125,12 +125,18 @@ def test_certificate_errors_get_no_invented_steps(demo) -> None:
     assert "certificates" in nxt["response"] and nxt["execution"]["tool_calls"] == 0
 
 
-def test_dns_time_outs_get_dns_steps_not_the_wan(demo) -> None:
+def test_dns_time_outs_with_a_fault_elsewhere_skip_the_working_path(demo) -> None:
+    """SCN-02: Singapore's forward path works (E1) and some of its clients time out (E2). The rule-based diagnosis now finds the
+    cause on other routers (a more specific route at the core sends replies to New York), so the steps follow the diagnosed
+    routers and the DNS evidence, and never re-check the Singapore path that is known to work. Before the diagnosis found this
+    cause, the same incident had no cause and got DNS steps only (that rule is covered by the plan tests above)."""
     (turn,) = ask(demo, "INC-20260422-0402", "Give me step-by-step troubleshooting")
-    commands_run = [s["command"] for s in guide_steps(turn)]
-    assert commands_run and all(s["domain"] == "dns" for s in guide_steps(turn))
-    assert turn["response"].startswith("Nothing points at a cause yet") and "routing checks for Singapore" in turn["response"]
-    assert not any(w in c for c in commands_run for w in WAN_EDGE_COMMANDS)
+    steps = guide_steps(turn)
+    assert turn["response"].startswith("These 4 read-only steps follow the likely routing fault")
+    assert "I left out routing checks for Singapore because the path from there works (E1)." in turn["response"]
+    assert not [s for s in steps if s["device_id"].startswith("SIN-")], "the working Singapore path is not re-checked"
+    assert any(s["device_id"] == "NYC-RTR-01" and s["command"] == "show ip bgp summary" for s in steps), "the diagnosed router"
+    assert any(s["domain"] == "dns" and s["command"].startswith("dig ") for s in steps)
     assert {r["evidence_id"] for r in turn["evidence_references"]} >= {"E2"}, "the evidence the steps rest on is cited"
 
 

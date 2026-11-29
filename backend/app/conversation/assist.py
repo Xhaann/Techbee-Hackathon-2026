@@ -14,6 +14,7 @@ from app.advanced.layers import layer_of
 from app.advanced.schema import Layer
 from app.protocols import interpret as protocol_output
 from app.engine.safety import injection_flags, is_read_only_command
+from app.conversation.plain import join
 from app.engine.schema import EvidenceItem, FaultDomain
 from app.reasoning.commands import Command, commands_for, facts as topo_facts
 
@@ -68,7 +69,7 @@ def where(sites: list[str]) -> str:
 def impact(f: Facts) -> str:
     services = [SERVICE_TEXT.get(s, s) for s in f.services if s in SERVICE_TEXT]
     if services:
-        return ", ".join(services[:3])
+        return join(services[:3])
     if f.symptoms:
         first = f.symptoms[0]
         # Lower-case the opening word mid-sentence, but never an acronym or identifier (IDS, ERP, VPN, NYC-RTR-01).
@@ -363,6 +364,7 @@ def plan_checks(grounds: Grounds, site_id: str | None, device_id: str | None = N
     if site_id:
         pool += commands_for(site_id=site_id, services=list(dict.fromkeys(services)) or None)
     devices_info = topo_facts()["devices"]
+    implicated = {devices_info[device].site_id for device in devices if device in devices_info}
     chosen: dict[tuple[str, str], Command] = {}
     if device_id:
         for command in commands_for(device_id=device_id, site_id=site_id):
@@ -372,8 +374,10 @@ def plan_checks(grounds: Grounds, site_id: str | None, device_id: str | None = N
         if command.domain not in order:
             continue
         site = devices_info[command.device_id].site_id if command.device_id in devices_info else None
-        if command.domain == FaultDomain.ROUTING and site in ruled_out and FaultDomain.ROUTING not in strong \
-                and FaultDomain.WAN_ISP not in strong:
+        # The diagnosis or the evidence overrides a working path only where it names a device: a routing fault diagnosed on
+        # another router (replies misrouted at the core) is no reason to re-check the forward path that is known to work.
+        if command.domain == FaultDomain.ROUTING and site in ruled_out and not (
+                ({FaultDomain.ROUTING, FaultDomain.WAN_ISP} & strong) and site in implicated):
             continue
         chosen.setdefault((command.device_id, command.command), command)
     def place(command: Command) -> int:

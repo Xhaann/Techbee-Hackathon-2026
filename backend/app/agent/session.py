@@ -15,7 +15,7 @@ from app.core.config import Settings, get_settings
 from app.engine.engine import DiagnosisEngine, ModelSession, parse_draft
 from app.engine.evidence import build_catalog
 from app.engine.executor import MAX_TOOL_CALLS, ToolCallRecord, ToolExecutor
-from app.engine.planner import SERVICE_KEYWORDS, DiagnosisRequestError, RuleBasedPlanner, resolve_context
+from app.engine.planner import SERVICE_KEYWORDS, DiagnosisRequestError, RuleBasedPlanner, mentions_service, resolve_context
 from app.engine.correlation import correlate
 from app.engine.retrieval import NoRetrieval, Retriever
 from app.engine.safety import injection_flags
@@ -32,13 +32,15 @@ SERVICE_TERMS = {SERVICE_ROLES[role]: pattern for role, pattern in SERVICE_KEYWO
     PathService.INTERNET: re.compile(r"\b(internet|external (sites|websites)|public web)\b", re.IGNORECASE),
     PathService.APPLICATION: re.compile(r"\b(applications?|apps?|erp|portal|corporate services?|intranet|data cent(re|er))\b", re.IGNORECASE),
 }
+# A symptom phrase stops before a time word or a conjunction: "slow apps but New York is fine" gives "slow apps".
+PHRASE_END = r"(?!(?:since|for|from|at|in|after|when|this|and|but|or|while|whereas|so|yet|though)\b)"
 SYMPTOM_TERMS = re.compile(
-    r"\b(cannot (?:access|reach|connect|open|resolve|obtain|log ?in)\w*(?: (?!(?:since|for|from|at|in|after|when|this)\b)[a-z]+){0,3}"
-    r"|can't (?:access|reach|connect|get on|get to)\w*(?: (?!(?:since|for|from|at|in|after|when|this)\b)[a-z]+){0,3}"
-    r"|unable to (?:access|reach|connect|resolve|log ?in)\w*(?: (?!(?:since|for|from|at|in|after|when|this)\b)[a-z]+){0,3}"
-    r"|lost (?:all )?(?:[a-z]+ ){0,3}?(?:connectivity|connection|access|service)s?|no (?:[a-z]+ )?(?:connectivity|connection)"
-    r"|offline|down|outage|unreachable|not working|slow(?: (?!(?:since|for|from|at|in|after|when|this)\b)[a-z]+){0,2}|packet loss"
-    r"|choppy(?: [a-z]+)?|timeouts?|dropp\w+(?: [a-z]+)?|reboot\w*|intermittent(?: [a-z]+)?|no (?:ip address|network))\b", re.IGNORECASE)
+    rf"\b(cannot (?:access|reach|connect|open|resolve|obtain|log ?in)\w*(?: {PHRASE_END}[a-z]+){{0,3}}"
+    rf"|can't (?:access|reach|connect|get on|get to)\w*(?: {PHRASE_END}[a-z]+){{0,3}}"
+    rf"|unable to (?:access|reach|connect|resolve|log ?in)\w*(?: {PHRASE_END}[a-z]+){{0,3}}"
+    rf"|lost (?:all )?(?:[a-z]+ ){{0,3}}?(?:connectivity|connection|access|service)s?|no (?:[a-z]+ )?(?:connectivity|connection)"
+    rf"|offline|down|outage|unreachable|not working|slow(?: {PHRASE_END}[a-z]+){{0,2}}|packet loss"
+    rf"|choppy(?: [a-z]+)?|timeouts?|dropp\w+(?: [a-z]+)?|reboot\w*|intermittent(?: [a-z]+)?|no (?:ip address|network))\b", re.IGNORECASE)
 TIMEFRAME_TERMS = re.compile(
     r"\b(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?Z?|since \d{1,2}(?::\d{2})?\s?(?:am|pm)?(?: [A-Z]{2,4})?"
     r"|(?:for|in) the (?:last|past) \d+ (?:minutes?|hours?)|\d+ (?:minutes?|hours?) ago|this (?:morning|afternoon|evening)"
@@ -72,7 +74,7 @@ def understand(report: str, scenario_id: str, topology: NetworkTopology, site_id
     devices = sorted(set(device_ids) | {device for device in known_devices
                                         if re.search(rf"\b{re.escape(device)}\b", report, re.IGNORECASE)})
     services = list(dict.fromkeys([PathService(service).value for service in services]
-                                  + [service.value for service, pattern in SERVICE_TERMS.items() if pattern.search(report)]))
+                                  + [service.value for service, pattern in SERVICE_TERMS.items() if mentions_service(pattern, report)]))
     symptoms = list(dict.fromkeys(match.group(0).lower() for match in SYMPTOM_TERMS.finditer(report)))[:10]
     timeframe = next((match.group(0) for match in TIMEFRAME_TERMS.finditer(report)), UNKNOWN)
     fields = {"site": sites, "service": services, "symptoms": symptoms, "timeframe": timeframe != UNKNOWN, "devices": devices}

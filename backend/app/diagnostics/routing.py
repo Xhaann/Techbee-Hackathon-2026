@@ -52,7 +52,32 @@ def change_ref(change: RouteChange) -> EvidenceRef:
     return evidence("route_changes", change.change_id, change.timestamp)
 
 
-def route_change_findings(device_id: str, changes: list[RouteChange]) -> list[Finding]:
+def hop_owner(topology: NetworkTopology | None, address: Any) -> str | None:
+    """The device that owns a next-hop address, when the topology knows it."""
+    if topology is None or address is None:
+        return None
+    return next((interface.device_id for interface in topology.interfaces
+                 if interface.ip_address is not None and interface.ip_address.ip == address), None)
+
+
+def listed(changes: list[RouteChange], topology: NetworkTopology | None) -> str:
+    """The changed prefixes (the first ten, as before), and for routes that now point somewhere, the device they point at:
+    the next hop is what says where the traffic for those addresses goes now."""
+    prefixes = sorted({str(change.prefix) for change in changes})[:10]
+    via: dict[str, str] = {}
+    for change in changes:
+        owner = hop_owner(topology, change.new_next_hop)
+        if owner and str(change.prefix) in prefixes:
+            via.setdefault(str(change.prefix), owner)
+    if not via:
+        return ", ".join(prefixes)
+    groups: dict[str, list[str]] = {}
+    for prefix in prefixes:
+        groups.setdefault(via.get(prefix, ""), []).append(prefix)
+    return "; ".join(", ".join(members) + (f" via {owner}" if owner else "") for owner, members in groups.items())
+
+
+def route_change_findings(device_id: str, changes: list[RouteChange], topology: NetworkTopology | None = None) -> list[Finding]:
     findings = []
     labels = {
         RouteChangeType.WITHDRAWN: ("ROUTES_WITHDRAWN", "withdrawn"),
@@ -64,8 +89,7 @@ def route_change_findings(device_id: str, changes: list[RouteChange]) -> list[Fi
         if matched:
             findings.append(Finding(
                 code=code, kind=FindingKind.OBSERVED, device_id=device_id,
-                summary=f"{len(matched)} routes {label} on {device_id} "
-                        f"({', '.join(sorted({str(change.prefix) for change in matched})[:10])})",
+                summary=f"{len(matched)} routes {label} on {device_id} ({listed(matched, topology)})",
                 evidence=capped([change_ref(change) for change in matched]),
             ))
     return findings
@@ -132,7 +156,7 @@ def get_routing_state(scenario_id: str, device_id: str, prefix: Any = None) -> T
                         f"since {neighbor.last_state_change.isoformat()} (reported reason: {neighbor.failure_reason})",
                 evidence=[neighbor_ref(neighbor)],
             ))
-    output.findings += route_change_findings(device.device_id, changes)
+    output.findings += route_change_findings(device.device_id, changes, topology)
     return output
 
 

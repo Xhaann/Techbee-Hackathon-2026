@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from app.engine.schema import EvidenceItem, EvidenceType, FaultDomain
-from app.reasoning.evidence_model import DOMAINS, EQUIVALENT, GENERIC, LABEL, PRIORS, TYPE_WEIGHT, likelihood
+from app.reasoning.evidence_model import DOMAINS, EQUIVALENT, GENERIC, LABEL, PRIORS, TYPE_WEIGHT, likelihood, misdirected
 
 ONSET_GRACE = timedelta(minutes=2)
 CONFIDENCE_BANDS = ((0.85, "high"), (0.6, "medium"), (0.0, "low"))
@@ -28,6 +28,7 @@ def calibrate(evidence: list[EvidenceItem], onset: datetime | None, flagged: set
     for item in evidence:
         by_code_tools[item.code].add(item.tool)
     context_codes = set(by_code_tools)
+    misrouted = any(misdirected(item) for item in evidence)
     calibrated = []
     for item in evidence:
         reasons = [f"{item.evidence_type.value.replace('_', ' ')} (x{TYPE_WEIGHT[item.evidence_type]:g})"]
@@ -44,6 +45,9 @@ def calibrate(evidence: list[EvidenceItem], onset: datetime | None, flagged: set
         if item.code in UP and context_codes & (RECOVERY | DEGRADATION):
             weight = 0.0
             reasons.append("a reachable path is expected after the recorded recovery or with a degraded (not failed) link")
+        elif item.code in UP and misrouted:
+            weight = 0.0
+            reasons.append("a reachable forward path is expected when a route sends only some hosts' traffic to another site")
         calibrated.append(CalibratedEvidence(item.evidence_id, item.code, item.device_id, round(min(weight, 1.2), 3), tuple(reasons),
                                              likelihood(item)))
     return calibrated
@@ -85,6 +89,16 @@ def posterior(calibrated: list[CalibratedEvidence]) -> Posterior:
     exp = {d: math.exp(s - peak) for d, s in scores.items()}
     total = sum(exp.values())
     return Posterior({d: round(v / total, 4) for d, v in exp.items()}, dict(contributions), used)
+
+
+MIN_FAULT_WEIGHT = 1.5  # positive evidence weight a fault domain needs before it can be named
+
+
+def supports_fault(result: Posterior) -> bool:
+    """Whether the evidence supports naming a fault: enough positive weight on one domain, and that domain clearly leading."""
+    leading, lead_p = result.top
+    strength = max((sum(delta for _, delta in result.contributions.get(d, []) if delta > 0) for d in FaultDomain), default=0.0)
+    return strength >= MIN_FAULT_WEIGHT and lead_p >= 0.35 and leading != FaultDomain.UNKNOWN
 
 
 def percent(probability: float) -> str:
@@ -165,7 +179,7 @@ def contradictions(evidence: list[EvidenceItem], conclusion: FaultDomain | None,
     codes = defaultdict(list)
     for item in evidence:
         codes[item.code].append(item)
-    explained = set(codes) & (RECOVERY | DEGRADATION)
+    explained = bool(set(codes) & (RECOVERY | DEGRADATION)) or any(misdirected(item) for item in evidence)
     if conclusion is not None:
         for code, reason in REFUTES.get(conclusion, {}).items():
             items = codes.get(code, []) if not (code in UP and explained) else []

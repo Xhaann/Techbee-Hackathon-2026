@@ -32,6 +32,8 @@ ISO = re.compile(r"\b\d{4}-\d{2}-\d{2}T(\d{2}:\d{2})(?::\d{2})?(?:\.\d+)?(?:Z|[+
 BETWEEN = re.compile(r"between (\d{2}:\d{2}) UTC and (\d{2}:\d{2}) UTC")
 PATH_TAIL = re.compile(r";\s*path [^;]*")
 PARENS = re.compile(r"\s*\([^()]*\)")
+# "2 change record(s)" -> "2 change records", "1 change record(s)" -> "1 change record"; resolved before PARENS strips the marker.
+PLURAL_MARK = re.compile(r"\b(\d+)((?:\s+[A-Za-z-]+){1,4}?)\((e?s)\)")
 REACH = re.compile(r"Layer-3 path (\S+) -> (\S+) is (\w+)(?: at (\S+) \(([^)]*)\))?")
 DENIED = re.compile(r"(\d+) flows? denied by rule (\S+)(?: \([^)]*\))? on (\S+)")
 HEALTHY = {"PATH_REACHABLE", "DEVICE_AVAILABLE", "NO_PACKET_LOSS_MEASURED"}
@@ -116,6 +118,19 @@ def sentence(text: str) -> str:
     return capital(text) + ("" if text.endswith((".", "?", "!")) else ".")
 
 
+def split_cause(text: str) -> tuple[str, str | None]:
+    """Splits "cause: detail" at the first ": " outside brackets, so "failure (exchange stalled: MTU mismatch)" stays whole."""
+    depth = 0
+    for position, char in enumerate(text):
+        if char in "([":
+            depth += 1
+        elif char in ")]":
+            depth = max(0, depth - 1)
+        elif char == ":" and depth == 0 and text[position + 1:position + 2] == " ":
+            return text[:position], text[position + 2:]
+    return text, None
+
+
 def problem(title: str, symptoms: list[str], description: str = "") -> str:
     """What users are seeing, as a short noun phrase ("the certificate errors"), taken from the report itself."""
     for text in [title.split(";")[0], *symptoms[:1], title, description]:
@@ -184,6 +199,7 @@ class Namer:
         """An audit summary rewritten for reading: no full paths, short times, names instead of identifiers."""
         text = SITE_CODE.sub(lambda m: SITE[m.group(1)], text)
         text = PATH_TAIL.sub("", text)
+        text = PLURAL_MARK.sub(lambda m: f"{m.group(1)}{m.group(2)}{'' if m.group(1) == '1' else m.group(3)}", text)
         text = PARENS.sub("", text)
         text = SINGULAR.sub(lambda m: f"1 {SINGULAR_WORD[m.group(1)]}", text)
         text = ISO.sub(lambda m: f"{m.group(1)} UTC", text)
@@ -291,10 +307,10 @@ class Namer:
 
     def cause(self, root_cause: str, with_ids: bool = False) -> str:
         """The root-cause statement as a clause: "LNK-WAN-NYC (...) is degraded: loss" becomes "the New York WAN link is degraded"."""
-        return lower_first(self.words(root_cause.split(": ")[0], with_ids))
+        return lower_first(self.words(split_cause(root_cause)[0], with_ids))
 
     def cause_detail(self, root_cause: str, with_ids: bool = False) -> str | None:
-        tail = root_cause.split(": ", 1)[1] if ": " in root_cause else None
+        tail = split_cause(root_cause)[1]
         return sentence(self.words(tail, with_ids)) if tail else None
 
     def verdict(self, diagnosis: Diagnosis, confirmed: bool, with_ids: bool = False, confidence: str | None = None) -> str:

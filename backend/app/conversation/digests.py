@@ -3,12 +3,16 @@
 A digest restates a few fields of a validated ToolResult in plain language. It never passes raw tool output through,
 and every string is redacted and length-limited.
 """
+import re
+from collections import Counter
+from datetime import datetime
 from typing import Any
 
 from app.engine.executor import ToolCallRecord
 from app.security.secrets import redact
 
 MAX_DIGEST_CHARS = 420
+RESTATES_RESULT = re.compile(r"^No configuration, policy or rule changes were recorded\b")
 
 
 def plural(count: int, word: str, many: str | None = None) -> str:
@@ -44,6 +48,23 @@ def routing(data: dict) -> str:
 
 def adjacency(data: dict) -> str:
     return f"adjacencies by state: {counts(data.get('adjacency_counts'))}"
+
+
+def adjacency_for(data: dict, protocols: set[str]) -> str:
+    """The adjacency result for the protocols the user asked about only (bgp, ospf), never another protocol's sessions as
+    if they answered the question. When the device has none of them, that is said, with what it does run."""
+    device = data.get("device_id", "the device")
+    adjacencies = data.get("adjacencies") or []
+    asked = " and ".join(name.upper() for name in sorted(protocols))
+    chosen = [a for a in adjacencies if a.get("protocol") in protocols]
+    if not chosen:
+        others = "; ".join(f"{a.get('protocol', '?').upper()} with {a.get('peer_device_id')} ({a.get('status')})"
+                           for a in adjacencies[:4])
+        return f"{device} has no {asked} sessions in the telemetry" + (f"; its routing adjacencies are {others}" if others else "")
+    states = Counter(a.get("status", "unknown") for a in chosen)
+    peers = [f"{a.get('peer_device_id')} {a.get('status')}" for a in chosen if a.get("status") != "healthy"]
+    return (f"{asked} on {device}: " + ", ".join(f"{count} {state}" for state, count in sorted(states.items()))
+            + (f" ({'; '.join(peers[:4])})" if peers else ""))
 
 
 def availability(data: dict) -> str:
@@ -133,6 +154,26 @@ def timeline(data: dict) -> str:
     return "; ".join(parts)
 
 
+def timeline_window(data: dict) -> str:
+    """A timeline read for a requested time: what was logged in that window, notable events first, and outages that began there."""
+    span = data.get("time_range") or {}
+    if not span.get("start") or not span.get("end"):
+        return timeline(data)
+    start, end = datetime.fromisoformat(span["start"]), datetime.fromisoformat(span["end"])
+    events = data.get("events") or []
+    notable = [e for e in events if e.get("severity") in ("emergency", "alert", "critical", "error", "warning")] or events
+    listed = "; ".join(f"{e['timestamp'][11:19]} {e['device_id']} {e['event_type'].replace('_', ' ').lower()}"
+                       + (f" on {e['interface_id'].split(':', 1)[1]}" if e.get("interface_id") else "") for e in notable[:4])
+    began = [i for i in data.get("intervals", []) if span["start"] <= i["started_at"] <= span["end"]]
+    text = f"between {start:%H:%M} and {end:%H:%M} UTC on {start.day} {start:%b}"
+    text += f" there were {plural(len(events), 'event')}, among them {listed}" if listed else " nothing was logged"
+    if len(notable) > 4:
+        text += f" and {len(notable) - 4} more"
+    if began:
+        text += f"; {plural(len(began), 'outage')} began in this window"
+    return text
+
+
 def changes(data: dict) -> str:
     items = data["changes"]
     if not items:
@@ -202,9 +243,14 @@ def digest(record: ToolCallRecord) -> str:
         reason = record.error or record.error_code or "the call did not complete"
         return redact(f"Did not complete ({record.error_code}): {reason}")[:MAX_DIGEST_CHARS]
     try:
-        text = DIGESTS[record.tool](record.result.data)
+        if record.tool == "get_event_timeline" and record.arguments.get("start") and record.arguments.get("end"):
+            text = timeline_window(record.result.data)
+        else:
+            text = DIGESTS[record.tool](record.result.data)
     except Exception:
         text = "completed"
-    if record.result.missing_data:
-        text += f"; {plural(len(record.result.missing_data), 'gap')} in the data (e.g. {record.result.missing_data[0][:120]})"
+    # A tool's note that nothing was recorded restates the result above; it isn't a separate gap in the data.
+    gaps = [gap for gap in record.result.missing_data if not RESTATES_RESULT.match(gap)]
+    if gaps:
+        text += f"; {plural(len(gaps), 'gap')} in the data (e.g. {gaps[0][:120]})"
     return redact(text)[:MAX_DIGEST_CHARS]
